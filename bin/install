@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+"$ROOT/bin/build"
+cd "$ROOT/pkgbuild"
+makepkg -fsi "$@"
+
+# A Wexxy left running is still the old build, with the old tools. Stop it,
+# refresh the bar plugin, and bring it back up the way the bar does.
+was_running=0
+if pgrep -x wexxy >/dev/null; then
+    was_running=1
+    pkill -x wexxy || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x wexxy >/dev/null || break
+        sleep 0.3
+    done
+fi
+if [ -d "$HOME/.config/omarchy/plugins/snappy.wexbide" ]; then
+    wexxy plugin install
+fi
+if [ "$was_running" = 1 ]; then
+    setsid -f wexxy --background >/dev/null 2>&1
+    echo "Restarted Wexxy in the background."
+fi

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Wexxy
+Comment=A voice AI dolphin that reads and explains what your Flipper Zero finds
+Comment[da]=En AI-delfin med stemme, der læser og forklarer, hvad din Flipper Zero finder
+Exec=wexxy
+Icon=wexxy
+Terminal=false
+Categories=Utility;
+StartupWMClass=wexxy

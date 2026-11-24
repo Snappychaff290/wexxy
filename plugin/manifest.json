@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "snappy.wexbide",
+  "name": "Wexbide",
+  "version": "1.0.0",
+  "author": "snappy",
+  "license": "MIT",
+  "description": "Wexbide, the Wexxy dolphin, in a small panel on the bar: talk to him by key, click, or wake word without opening the Wexxy window.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Wexbide",
+    "description": "Click to open the dolphin and talk; right-click to open the full Wexxy window.",
+    "category": "Tools",
+    "aliases": [
+      "wexxy",
+      "wexbide",
+      "dolphin",
+      "voice"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "centerEnd",
+    "defaults": {
+      "autostart": true
+    },
+    "schema": [
+      {
+        "key": "autostart",
+        "type": "boolean",
+        "label": "Start Wexxy in the background with the bar, so the wake word and key work right away",
+        "defaultValue": true
+      }
+    ]
+  }
+}
