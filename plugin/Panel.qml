@@ -28,6 +28,10 @@ Panel {
   // The key bind can arrive before Wexxy is up; the request waits for it.
   property bool talkPending: false
   property int frame: 0
+  // An alert from the event bus: a bubble slides out under the icon with
+  // what he is saying, and tucks away again on its own. It never takes the
+  // keyboard; clicking it opens the full panel.
+  property bool peeking: false
   readonly property bool online: link.connected && state !== null
 
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
@@ -62,6 +66,17 @@ Panel {
     if (root.state.mic === "recording") send("ptt", "stop")
     else send("listen")
   }
+
+  function peek() {
+    if (root.opened || !root.online) return
+    // Another panel or popup of the bar is open: leave it be. He is still
+    // heard, and the line waits in the panel.
+    if (root.bar && root.bar.activePopout && root.bar.activePopout !== peekOwner) return
+    root.peeking = true
+    peekTimer.restart()
+  }
+
+  onOpenedChanged: if (opened) peeking = false
 
   function openWexxy() {
     root.close()
@@ -121,7 +136,7 @@ Panel {
   // The dolphin only animates while someone is looking at it.
   Timer {
     interval: root.state ? Math.round(1000 / root.state.rate) : 500
-    running: root.opened && root.online && root.state.frames > 1
+    running: (root.opened || root.peeking) && root.online && root.state.frames > 1
     repeat: true
     onTriggered: root.frame = (root.frame + 1) % root.state.frames
   }
@@ -134,6 +149,25 @@ Panel {
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
     function talk(): void { root.open(); root.talk() }
+    function peek(): void { root.peek() }
+  }
+
+  // Stays out while he is still saying it or the pointer rests on it.
+  Timer {
+    id: peekTimer
+    interval: 8000
+    onTriggered: {
+      var talking = root.online && root.state.revealed < root.state.line.length
+      if (peekCard.containsMouse || talking) restart()
+      else root.peeking = false
+    }
+  }
+
+  // The bar closes a popup by calling its owner's close(); for the bubble
+  // that must not close the full panel.
+  QtObject {
+    id: peekOwner
+    function close() { root.peeking = false }
   }
 
   // ---- bar button
@@ -151,6 +185,55 @@ Panel {
     onPressed: function(b) {
       if (b === Qt.RightButton) root.openWexxy()
       else root.toggle()
+    }
+  }
+
+  PopupCard {
+    id: peekCard
+    anchorItem: button
+    bar: root.bar
+    owner: peekOwner
+    triggerMode: "hover"
+    open: root.peeking && root.online
+    contentWidth: peekCard.fittedContentWidth(Style.space(300))
+    contentHeight: peekCard.fittedContentHeight(peekRow.implicitHeight)
+
+    Row {
+      id: peekRow
+      width: parent.width
+      spacing: Style.space(10)
+
+      Rectangle {
+        width: 128
+        height: 64
+        color: Commons.Color.accent
+        Image {
+          anchors.fill: parent
+          source: root.online ? Model.frameUrl(root.state, root.frame) : ""
+          smooth: false
+          mipmap: false
+          fillMode: Image.PreserveAspectFit
+        }
+      }
+
+      Text {
+        width: parent.width - 128 - parent.spacing
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: root.online ? root.state.line.substring(0, root.state.revealed) : ""
+        color: Commons.Color.popups.text
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        wrapMode: Text.Wrap
+        maximumLineCount: 4
+        elide: Text.ElideRight
+      }
+    }
+
+    MouseArea {
+      anchors.fill: peekRow
+      cursorShape: Qt.PointingHandCursor
+      onClicked: { root.peeking = false; root.open() }
     }
   }
 
@@ -195,6 +278,31 @@ Panel {
             mipmap: false
             asynchronous: false
             fillMode: Image.PreserveAspectFit
+          }
+
+          // What the microphone hears, across the strip the listening
+          // dolphin leaves clear: two screen pixels to one of the Flipper's.
+          Repeater {
+            model: root.online ? root.state.levels : []
+            Rectangle {
+              required property var modelData
+              required property int index
+              readonly property int reach: Math.round(modelData * 4)
+              x: 256 - (root.state.levels.length - index) * 8
+              y: (4 - reach) * 2
+              width: 6
+              height: (reach * 2 + 1) * 2
+              color: "black"
+            }
+          }
+          // The wait before the clip is sent, running out.
+          Rectangle {
+            visible: root.online && root.state.sendIn >= 0
+            x: 0
+            y: 22
+            width: root.online ? Math.round(root.state.sendIn * 128) * 2 : 0
+            height: 4
+            color: "black"
           }
         }
 

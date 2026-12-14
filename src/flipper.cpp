@@ -673,7 +673,7 @@ void Flipper::waitForNfcCard(int seconds, qint64 deadline, Reply reply) {
 // sent its own "who is there?" and the answer carries the card's ID.
 void Flipper::probeNfcFamilies(QStringList families, int seconds, qint64 deadline, Reply reply) {
     if (families.isEmpty()) {
-        if (QDateTime::currentMSecsSinceEpoch() >= deadline)
+        if (m_cancelRead || QDateTime::currentMSecsSinceEpoch() >= deadline)
             return leaveNfc(failure("timeout", QString("No card seen in %1 s.").arg(seconds)), reply);
         // The tool still holds the Flipper through the short rest.
         QTimer::singleShot(120, this, [this, reply, seconds, deadline] {
@@ -978,8 +978,11 @@ QJsonArray Flipper::tools() const {
     if (m_commands.contains("ir"))
         list << tool("ir_receive",
                      "Wait for one press of an infrared remote pointed at the Flipper. Returns the protocol, "
-                     "address, command, and a capture_id.",
-                     timeoutProperty(15));
+                     "address, command, and a capture_id. A signal the Flipper can't decode comes back as RAW "
+                     "with its recorded timings; set raw to get the recorded timings of any press, for a "
+                     "signal card that shows what was really received or to compare two presses.",
+                     QJsonObject{{"timeout_s", timeoutProperty(15).value("timeout_s")},
+                                 {"raw", QJsonObject{{"type", "boolean"}}}});
     if (m_commands.contains("storage")) {
         const QJsonObject path{{"path", QJsonObject{{"type", "string"}, {"description", "A path on the SD card, starting with /ext"}}}};
         list << tool("list_files", "List a folder on the Flipper's SD card, such as /ext/subghz, /ext/nfc, "
@@ -1059,11 +1062,25 @@ QJsonArray Flipper::tools() const {
     return list;
 }
 
+void Flipper::cancelRead() {
+    if (!m_toolActive)
+        return;
+    m_cancelRead = true;
+    // A command that runs until it has caught something is stopped the way
+    // it would be on catching it; the loops in between look at the flag.
+    if (m_running && m_current.until && !m_interrupting && m_current.payload.isEmpty() && m_device) {
+        m_interrupting = true;
+        m_device->write("\x03");
+        m_timeout.start(1500);
+    }
+}
+
 void Flipper::call(const QString &name, const QJsonObject &args, Reply reply) {
     if (!connected())
         return reply(failure("device_gone", "No Flipper is connected."));
     if (m_toolActive)
         return reply(failure("busy", "The Flipper is busy with another command."));
+    m_cancelRead = false;
     // Only what tools() lists right now can be asked for, whatever the name.
     bool offered = false;
     for (const auto &tool : tools())
@@ -1115,7 +1132,7 @@ void Flipper::dispatch(const QString &name, const QJsonObject &args, Reply reply
         const int half = qMax(2, seconds / 2);
         readNfc(half, [this, reply, seconds, half](const QJsonObject &nfc) {
             const QString code = nfc.value("error").toObject().value("code").toString();
-            if (nfc.value("ok").toBool() || code == "device_gone")
+            if (nfc.value("ok").toBool() || code == "device_gone" || m_cancelRead)
                 return reply(nfc);
             m_toolActive = true;
             captureLight(true);
@@ -1534,7 +1551,7 @@ void Flipper::dispatch(const QString &name, const QJsonObject &args, Reply reply
     const auto parse = rfid ? &Analysis::parseRfidRead : &Analysis::parseIrReceive;
     m_toolActive = true;
     captureLight(true);
-    enqueue({rfid ? "rfid read" : "ir rx", [parse](const QString &output) { return !parse(output).isEmpty(); },
+    enqueue({rfid ? "rfid read" : args.value("raw").toBool() ? "ir rx raw" : "ir rx", [parse](const QString &output) { return !parse(output).isEmpty(); },
              seconds * 1000, [this, reply, parse, rfid, seconds](const QString &output, const QString &error) {
         m_toolActive = false;
         if (error == "device_gone")

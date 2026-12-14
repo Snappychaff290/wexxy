@@ -56,6 +56,10 @@ public:
     // Its serial port speaks either the text CLI or protobuf RPC, never both,
     // so the stream pauses while a command runs and resumes afterwards.
     void setMirror(bool mirror);
+    // Ends a read that is waiting for a tag, card or remote, as if its time
+    // had run out. For the watch, which has to make way when the user asks
+    // something.
+    void cancelRead();
     static QByteArray rpcMessage(quint32 commandId, int field);
     // Pulls complete RPC messages off the front of `buffer` and returns the
     // screen frames among them (1024 bytes each, 128x64, one bit per pixel).
@@ -127,6 +131,7 @@ private:
     Mode m_mode = Cli;
     bool m_mirror = true;
     bool m_toolActive = false;
+    bool m_cancelRead = false;
     bool m_recovering = false;
     int m_helpTries = 0;
     quint32 m_commandId = 0;

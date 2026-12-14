@@ -2,6 +2,7 @@
 
 #include <QDate>
 #include <QDir>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
@@ -11,6 +12,33 @@ Notes::Notes(const QString &directory) : m_path(directory + "/notes.json") {
     QFile file(m_path);
     if (file.open(QIODevice::ReadOnly))
         m_notes = QJsonDocument::fromJson(file.readAll()).array();
+}
+
+bool Notes::jot(const QString &path, const QString &line, QString *error) {
+    const QString text = line.simplified();
+    const auto fail = [error](const QString &why) {
+        if (error)
+            *error = why;
+        return false;
+    };
+    if (text.isEmpty())
+        return fail("There is nothing to write down.");
+    if (text.size() > MaxJot)
+        return fail(QString("A line on the notepad is at most %1 characters; shorten it.").arg(MaxJot));
+    // Read fresh each time: the user edits the file from the tray.
+    QString pad;
+    QFile current(path);
+    if (current.open(QIODevice::ReadOnly))
+        pad = QString::fromUtf8(current.readAll());
+    if (pad.size() + text.size() > MaxPad)
+        return fail("The notepad is full. Tell the user, so they can clear some of it.");
+    if (!pad.isEmpty() && !pad.endsWith('\n'))
+        pad += '\n';
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write((pad + "- " + text + "\n").toUtf8()) < 0 || !file.commit())
+        return fail("The notepad couldn't be written.");
+    return true;
 }
 
 int Notes::add(const QString &note, QString *error) {

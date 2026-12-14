@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
+#include <QSet>
 #include <functional>
 
 // The dolphin's view of the user's desktop, and his hands on it. Reading:
@@ -10,7 +11,8 @@
 // the user drags out, the text they highlighted or copied, the apps
 // installed, and their reminders. Acting: copying text to the clipboard,
 // typing into a window, focusing, moving or closing windows, switching
-// workspace, and opening an app, file or link.
+// workspace, opening an app, file or link, and opening a terminal in a
+// folder with a command running in it.
 //
 // Nothing runs on its own: each is a tool call made during a turn the user
 // started, the backend shows every one of them with the reply, and the
@@ -51,6 +53,17 @@ public:
 
     static QJsonObject failure(const QString &code, const QString &message);
 
+    // The folder `given` names (~/x, x relative to home, or an absolute
+    // path), canonical and inside `home`; empty when there is none, with
+    // `closest` filled with folders of that name further down.
+    static QString resolveFolder(const QString &given, const QString &home, QStringList *closest = nullptr);
+    // Folders under `root` named `name` (any case), shallowest first, at
+    // most 8, written with ~ for `root`.
+    static QStringList foldersNamed(const QString &root, const QString &name, int depth = 4);
+    // uwsm-app's arguments that open the user's terminal in `folder`,
+    // running `command` in bash if there is one.
+    static QStringList terminalArguments(const QString &folder, const QString &command);
+
     // Which of the user's permissions an acting tool needs ("clipboard",
     // "typing", "windows", "opening"); empty for tools that only read.
     static QString confirmKind(const QString &name);
@@ -76,6 +89,9 @@ private:
     static QStringList appDirectories();
     // Both hyprctl listings, or a failure.
     void hyprland(std::function<void(const QJsonObject &failed, const QJsonArray &clients, const QJsonArray &monitors)> done);
+    // The first terminal window not in `before`, checking for about six
+    // seconds; empty if none appears.
+    void awaitWindow(const QSet<QString> &before, int tries, std::function<void(const QJsonObject &)> found);
 
     bool m_windows = false;
     bool m_pictures = false;
@@ -85,4 +101,5 @@ private:
     bool m_region = false;
     bool m_open = false;
     bool m_reminders = false;
+    bool m_terminal = false;
 };

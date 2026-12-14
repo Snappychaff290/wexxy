@@ -21,6 +21,14 @@ public:
     // The notes as lines for the system prompt; empty when there are none.
     QString asPrompt() const;
 
+    // The user's notepad: the Notes card in the Omarchy side tray
+    // (snappy.notes), which is one plain text file they read and edit
+    // there. The dolphin can only add a line to the end of it; false with
+    // `error` saying why not.
+    static constexpr int MaxJot = 500;
+    static constexpr int MaxPad = 20000;
+    static bool jot(const QString &path, const QString &line, QString *error = nullptr);
+
 private:
     void save() const;
 

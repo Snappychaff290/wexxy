@@ -1,0 +1,34 @@
+# Build output (bin/build and bin/test both build under here)
+/build/
+
+# makepkg working folders and built packages
+/pkgbuild/pkg/
+/pkgbuild/src/
+*.pkg.tar.*
+
+# qmake and make leftovers from building in the source tree by mistake
+.qmake.stash
+Makefile
+*.o
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+*.pro.user*
+
+# Private settings for this machine (.env.example is the template)
+.env
+.env.*
+!.env.example
+
+# Editors and tools
+.vscode/
+.idea/
+*.swp
+*~
+.claude/settings.local.json
+
+# Built binaries and generated test files
+/wexxy
+/tests/wexxy_tests
+/tests/target_wrapper.sh
+*.moc

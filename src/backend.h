@@ -9,10 +9,16 @@
 #include "brain.h"
 #include "captures.h"
 #include "desktop.h"
+#include "events.h"
 #include "flipper.h"
 #include "notes.h"
+#include "trayapps.h"
+#include "project.h"
 #include "sandbox.h"
+#include "spotify.h"
+#include "websearch.h"
 #include "voice.h"
+#include "ducker.h"
 #include "wake.h"
 
 // Ties the pieces together and is what QML sees: the dolphin's mood, the
@@ -51,6 +57,13 @@ class Backend : public QObject {
     Q_PROPERTY(QString confirmDetail READ confirmDetail NOTIFY confirmChanged)
     Q_PROPERTY(bool webEnabled READ webEnabled NOTIFY desktopChanged)
     Q_PROPERTY(bool background READ background CONSTANT)
+    Q_PROPERTY(QVariantList micLevels READ micLevels NOTIFY micLevelsChanged)
+    Q_PROPERTY(double sendIn READ sendIn NOTIFY micLevelsChanged)
+    Q_PROPERTY(bool handsFree READ handsFree NOTIFY statusChanged)
+    Q_PROPERTY(bool conversation READ conversation NOTIFY conversationChanged)
+    Q_PROPERTY(QVariantList confirmDiff READ confirmDiff NOTIFY confirmChanged)
+    Q_PROPERTY(bool watching READ watching NOTIFY watchChanged)
+    Q_PROPERTY(QString project READ projectName NOTIFY projectChanged)
 
 public:
     // Tests pass a temp directory for the capture library and no hardware.
@@ -103,6 +116,30 @@ public:
     Q_INVOKABLE void listen();
     Q_INVOKABLE void toggleWake();
     void setWake(bool enabled);
+    // What the microphone hears while a clip is recorded, newest last and
+    // each 0 to 1, and how much of the wait before a hands-free clip is
+    // sent is left (1 to 0, or -1 when it isn't counting down).
+    QVariantList micLevels() const;
+    double sendIn() const { return m_voice.sendIn(); }
+    bool handsFree() const { return m_voice.handsFree(); }
+    // Conversation: after a question asked by voice, the microphone opens
+    // while he answers so you can talk over him, and stays open a few
+    // seconds after for a follow-up. Off, or after a typed question, the
+    // microphone is only opened by the key, the button or the wake word.
+    bool conversation() const { return m_conversation; }
+    Q_INVOKABLE void toggleConversation() { setConversation(!m_conversation); }
+    void setConversation(bool enabled);
+    // Things he says without being asked: the Flipper arriving or leaving,
+    // its battery running low. Off in tests unless they switch it on.
+    void setReactions(bool enabled) { m_reactions = enabled; }
+    // The shared event bus (snappy.events.jsonl): his plugins and scripts
+    // post there, and he speaks up for an alert, shows a notice without a
+    // sound, and keeps the rest for recent_events. He posts his own events
+    // too: the Flipper coming and going, its battery, each capture. Off,
+    // he neither follows the bus nor posts to it.
+    bool eventsEnabled() const { return m_eventsEnabled; }
+    void setEvents(bool enabled);
+    EventBus &events() { return m_events; }
     // The switch for his view of the desktop. Off, the windows, screen and
     // selection tools are neither offered to him nor run.
     bool desktopEnabled() const { return m_desktopEnabled; }
@@ -123,6 +160,24 @@ public:
     // target it would use. Empty when nothing is waiting.
     QString confirmText() const { return m_confirmText; }
     QString confirmDetail() const { return m_confirmDetail; }
+    // For a change to a file, the diff the user is saying yes or no to, as
+    // rows of [marker, text, line number].
+    QVariantList confirmDiff() const { return m_confirmDiff; }
+    // The folder he has been given for coding help, and the commands he
+    // may run in it. Only the user sets these (`wexxy project ...`).
+    Project &project() { return m_project; }
+    QString projectName() const { return m_project.root().section('/', -1); }
+    QString projectLine() const;
+    // Watching for tags: the Flipper keeps reading on its own, and he says
+    // what each tag held to it is, without being asked. A question pauses
+    // the watch and it picks up again after the answer.
+    bool watching() const { return m_watch; }
+    Q_INVOKABLE void toggleWatch() { setWatch(!m_watch); }
+    QString setWatch(bool enabled);
+    // Writes a findings report as Markdown: the prose is the model's, the
+    // evidence under each finding and the table of captures come from the
+    // library. Returns {"ok", "data": {"path", ...}}.
+    QJsonObject writeReport(const QJsonObject &input);
     // "yes" runs it, "always" runs it and stops asking for that kind of
     // action, anything else refuses.
     Q_INVOKABLE void answerConfirm(const QString &answer);
@@ -130,6 +185,12 @@ public:
     QStringList trusted() const { return m_trusted; }
     void forgetTrust();
     Notes &notes() { return m_notes; }
+    // The file behind the Notes card in the Omarchy side tray, where jot
+    // adds a line when he has something for the user to remember.
+    QString notepadPath() const { return m_notepadPath; }
+    // The folder behind the Sandbox tab of the side tray, where
+    // tray_app_write puts the little apps he is asked to make.
+    QString trayAppsDirectory() const { return m_trayAppsDirectory; }
     // Everything the bar plugin draws, as one JSON object.
     QJsonObject state() const;
     Q_INVOKABLE void setMood(const QString &mood, const QString &label = {});
@@ -149,6 +210,10 @@ public:
     // Runs one of the dolphin's tools and hands back its result. Public so
     // tests can call tools the way the brain does.
     void runTool(const QString &name, const QJsonObject &input, std::function<void(const QJsonObject &)> done);
+    // Runs a tool after the ones queued before it have finished; the brain's
+    // calls go through here.
+    void queueTool(const QString &name, const QJsonObject &input, std::function<void(const QJsonObject &)> done);
+    bool planApproved() const { return m_planApproved; }
     Captures &captures() { return m_captures; }
     QJsonArray tools() const;
     QString statusLine() const;
@@ -173,14 +238,32 @@ signals:
     void desktopChanged();
     void localChanged();
     void confirmChanged();
+    void micLevelsChanged();
+    void conversationChanged();
+    void watchChanged();
+    void projectChanged();
     void stateChanged();
     void windowRequested(bool show);
 
 private:
+    void nextTool();
     QJsonObject keepCapture(QJsonObject result);
     void perform(const QString &name, const QJsonObject &input, std::function<void(const QJsonObject &)> done);
     bool runLocalTool(const QString &name, const QJsonObject &input, std::function<void(const QJsonObject &)> done);
     void setNotice(const QString &notice);
+    void heardByVoice(const QString &text);
+    void speakReply();
+    void listenForFollowUp();
+    void noticeFlipper();
+    bool react(const QString &mood, const QString &line, bool aloud = true, bool peek = false);
+    void heardEvent(const QJsonObject &event);
+    void postEvent(const QString &kind, const QString &text, const QString &level = "info", const QJsonObject &data = {});
+    void interject(const QString &line);
+    QVariantMap signalCard(const QJsonObject &capture, int id) const;
+    void askFirst(const QString &kind, const QString &text, const QString &detail, std::function<void(bool)> answered);
+    QString watchTool() const;
+    void watchOnce();
+    void sawWhileWatching(const QJsonObject &result);
 
     Captures m_captures;
     Notes m_notes;
@@ -190,8 +273,25 @@ private:
     QVariantList m_commandLog;
     Flipper m_flipper;
     Desktop m_desktop;
+    Project m_project;
+    Spotify m_spotify;
+    WebSearch m_webSearch;
+    // Changes he made to the project this turn, shown as diff cards with
+    // the reply whatever he says about them.
+    QVariantList m_editCards;
+    QVariantList m_confirmDiff;
+    QString m_reportsDirectory;
+    QString m_notepadPath;
+    QString m_trayAppsDirectory;
+    bool m_watch = false;
+    bool m_watchBusy = false;
+    // The tag that is on the Flipper's back right now, so it is announced
+    // once and not on every read until it is taken away.
+    QString m_watchLast;
     Brain m_brain;
     Voice m_voice;
+    // Other apps are turned down while the microphone is on a clip.
+    Ducker m_ducker;
     Wake m_wake;
     bool m_wakeEnabled = false;
     // False in tests, which must not write this machine's settings.
@@ -202,6 +302,11 @@ private:
     QStringList m_trusted;
     QString m_confirmText, m_confirmDetail, m_confirmKind;
     std::function<void(bool)> m_confirmed;
+    // A plan of steps the user said yes to; it lasts until the turn ends.
+    bool m_planApproved = false;
+    QList<std::function<void()>> m_toolQueue;
+    bool m_toolRunning = false;
+    int m_toolGeneration = 0;
     QTimer m_confirmTimeout;
     QStringList m_wakePhrases;
     bool m_background = false;
@@ -223,4 +328,20 @@ private:
     QByteArray m_screen;
     double m_volume = 0.6;
     QTimer m_rest, m_doze;
+    bool m_conversation = true;
+    // This turn was asked by voice, so the reply may be spoken over and
+    // followed up; and its line is being spoken, so the follow-up is due
+    // once he is done.
+    bool m_byVoice = false;
+    bool m_followUpDue = false;
+    bool m_reactions = false;
+    bool m_flipperWasHere = false;
+    bool m_batteryWarned = false;
+    bool m_batteryPosted = false;
+    EventBus m_events;
+    bool m_eventsEnabled = true;
+    // An alert that came while he was busy, said once he is free, unless
+    // it has gone stale by then.
+    QJsonObject m_pendingAlert;
+    QTimer m_alertRetry;
 };

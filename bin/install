@@ -2,6 +2,10 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+# Install the PKGBUILD's depends and makedepends before building: bin/build runs
+# qmake6, which stops with "Unknown module(s) in QT: serialport" (or another
+# module) on a machine that doesn't have them yet.
+(cd "$ROOT/pkgbuild" && makepkg --syncdeps --nobuild --noconfirm)
 "$ROOT/bin/build"
 cd "$ROOT/pkgbuild"
 makepkg -fsi "$@"

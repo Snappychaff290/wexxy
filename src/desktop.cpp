@@ -1,4 +1,5 @@
 #include "desktop.h"
+#include "terminal.h"
 
 #include <QBuffer>
 #include <QDir>
@@ -16,7 +17,7 @@ namespace {
 
 const QStringList Names{"list_windows", "look_at_desktop", "read_selection", "copy_text", "type_text",
                         "manage_window", "switch_workspace", "open_on_desktop", "find_apps", "set_reminder",
-                        "list_reminders"};
+                        "list_reminders", "read_terminal", "open_terminal", "wait"};
 
 QJsonObject tool(const QString &name, const QString &description, const QJsonObject &properties) {
     return {{"name", name},
@@ -57,6 +58,7 @@ Desktop::Desktop(bool enabled, QObject *parent) : QObject(parent) {
     m_type = m_windows && installed("wtype");
     m_region = m_pictures && installed("slurp");
     m_open = wayland && installed("xdg-open");
+    m_terminal = m_windows && installed("xdg-terminal-exec");
     m_reminders = installed("omarchy-reminder");
 }
 
@@ -91,6 +93,14 @@ QJsonArray Desktop::tools() const {
                      "(clipboard), exactly as text. Better than a picture when they ask you to check, explain or "
                      "rewrite something they selected. Use it only when the user asks.",
                      {{"source", QJsonObject{{"enum", QJsonArray{"selection", "clipboard"}}}}});
+    if (m_windows)
+        list << tool("read_terminal",
+                     "What is going on in the user's terminal: the folder it is in, the command running there, "
+                     "and, when the terminal is running tmux, the last lines on it as text. With no window it "
+                     "is the terminal they used last. Use it when they ask about an error or output in their "
+                     "terminal; if it can't give the text, look_at_desktop with that window can show it.",
+                     {{"window", QJsonObject{{"type", "string"}, {"description", "A window id from list_windows"}}},
+                      {"lines", QJsonObject{{"type", "integer"}, {"description", "How many lines back, default 200, at most 1000"}}}});
     const QJsonObject string{{"type", "string"}};
     const QJsonObject window{{"type", "string"}, {"description", "A window id from list_windows"}};
     const QJsonObject workspace{{"type", "integer"}, {"description", "1 to 10"}};
@@ -120,6 +130,21 @@ QJsonArray Desktop::tools() const {
         list << tool("find_apps", "The apps installed on this computer, by name. Give a query to keep only names containing it.",
                      {{"query", string}});
     }
+    if (m_terminal)
+        list << tool("open_terminal",
+                     "Open a new terminal window in a folder, and optionally start a command in it, such as "
+                     "claude 'add a dark mode toggle to the settings page' to hand a coding job to Claude Code "
+                     "there. The command runs in bash, so quote it as you would on a command line; the terminal "
+                     "stays open with a shell when it ends. The folder can be a path or just a folder's name: "
+                     "when it isn't found, the closest folders by that name come back to pick from. Returns the "
+                     "new window's id, for type_text. The user is asked first.",
+                     {{"folder", QJsonObject{{"type", "string"}, {"description", "A folder in the home folder: ~/Work/app, Work/app, or a name such as app"}}},
+                      {"command", QJsonObject{{"type", "string"}, {"description", "Optional command to run there"}}}});
+    if (m_windows)
+        list << tool("wait",
+                     "Wait a few seconds, so an app that was just opened or started has time to be ready before "
+                     "you type into it or look at it.",
+                     {{"seconds", QJsonObject{{"type", "number"}, {"description", "0.5 to 20"}}}});
     if (m_reminders) {
         list << tool("set_reminder",
                      "Set a reminder or timer: a desktop notification after some minutes, with a short message.",
@@ -134,6 +159,7 @@ QString Desktop::confirmKind(const QString &name) {
          : name == "type_text" ? "typing"
          : name == "manage_window" || name == "switch_workspace" ? "windows"
          : name == "open_on_desktop" ? "opening"
+         : name == "open_terminal" ? "terminal"
          : QString();
 }
 
@@ -151,6 +177,13 @@ QJsonObject Desktop::describe(const QString &name, const QJsonObject &input) {
                           : action == "move_to_workspace" ? QString("Move a window to workspace %1?").arg(input.value("workspace").toInt())
                           : QString("Bring a window to the front?")},
                 {"detail", ""}};
+    }
+    if (name == "open_terminal") {
+        const QString command = input.value("command").toString().trimmed();
+        const QString folder = input.value("folder").toString().trimmed();
+        return {{"summary", command.isEmpty() ? QString("Open a terminal in %1?").arg(folder)
+                                              : QString("Open a terminal in %1 and run this?").arg(folder)},
+                {"detail", command.left(600)}};
     }
     const QString target = input.value("url").toString(input.value("file").toString(input.value("app").toString()));
     return {{"summary", "Open this?"}, {"detail", target.left(600)}};
@@ -184,6 +217,61 @@ QString Desktop::dispatcher(const QString &action, const QString &window, int wo
         return QString("hl.dsp.focus({ workspace = \"%1\" })").arg(workspace);
     *error = "The actions are focus, close and move_to_workspace.";
     return {};
+}
+
+QString Desktop::resolveFolder(const QString &given, const QString &home, QStringList *closest) {
+    QString path = given.trimmed();
+    if (path.isEmpty() || path == "~")
+        return QDir(home).canonicalPath();
+    if (path.startsWith("~/"))
+        path = home + path.mid(1);
+    else if (!QDir::isAbsolutePath(path))
+        path = home + "/" + path;
+    const QString canonical = QFileInfo(path).canonicalFilePath();
+    const QString root = QDir(home).canonicalPath();
+    if (!canonical.isEmpty() && QFileInfo(canonical).isDir() && (canonical == root || canonical.startsWith(root + "/")))
+        return canonical;
+    if (closest)
+        *closest = foldersNamed(root, QFileInfo(QDir::cleanPath(path)).fileName());
+    return {};
+}
+
+QStringList Desktop::foldersNamed(const QString &root, const QString &name, int depth) {
+    QStringList found;
+    if (name.isEmpty())
+        return found;
+    // Breadth first, so the shallower (likelier) folders come first; hidden
+    // folders and dependency trees are skipped, and the walk is bounded.
+    QStringList level{root};
+    int visited = 0;
+    for (int d = 0; d < depth && !level.isEmpty() && found.size() < 8; ++d) {
+        QStringList next;
+        for (const QString &directory : level) {
+            for (const QString &entry : QDir(directory).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
+                if (++visited > 20000 || found.size() >= 8)
+                    break;
+                if (entry.startsWith('.') || entry == "node_modules" || entry == "target" || entry == "build")
+                    continue;
+                const QString child = directory + "/" + entry;
+                if (entry.compare(name, Qt::CaseInsensitive) == 0)
+                    found << child;
+                next << child;
+            }
+        }
+        level = next;
+    }
+    for (QString &path : found)
+        path.replace(0, root.size(), "~");
+    return found;
+}
+
+QStringList Desktop::terminalArguments(const QString &folder, const QString &command) {
+    QStringList arguments{"--", "xdg-terminal-exec", "--dir=" + folder};
+    // An interactive shell, so the user's PATH (mise, ~/.local/bin) is set,
+    // and a shell left behind when the command ends.
+    if (!command.isEmpty())
+        arguments << "bash" << "-ic" << command + "\nexec \"${SHELL:-bash}\"";
+    return arguments;
 }
 
 QStringList Desktop::appDirectories() {
@@ -367,6 +455,63 @@ void Desktop::call(const QString &name, const QJsonObject &input, Reply reply) {
         return;
     }
 
+    if (name == "read_terminal") {
+        const QString window = input.value("window").toString();
+        const int lines = qBound(10, input.value("lines").toInt(200), 1000);
+        hyprland([this, reply, window, lines](const QJsonObject &failed, const QJsonArray &clients, const QJsonArray &) {
+            if (!failed.isEmpty())
+                return reply(failed);
+            const QJsonObject client = Terminal::pick(clients, window);
+            if (client.isEmpty())
+                return reply(failure("bad_args", window.isEmpty() ? "No terminal window is open."
+                                                                  : "No window has that id. list_windows has the ids."));
+            QJsonObject data{{"window", client.value("address")}, {"app", client.value("class")},
+                             {"title", client.value("title").toString().left(200)}};
+            const QJsonObject running = Terminal::inspect(qint64(client.value("pid").toDouble()));
+            for (const QString key : {"command", "cwd", "at_prompt"})
+                if (running.contains(key))
+                    data[key] = running.value(key);
+            const auto withoutText = [reply](QJsonObject data) {
+                data["text_available"] = false;
+                data["note"] = "This terminal can't hand over its text. look_at_desktop with this window shows what "
+                               "is on it; text comes through when the terminal runs tmux, or when the user pipes "
+                               "output to `wexxy ask`.";
+                reply({{"ok", true}, {"data", data}});
+            };
+            if (!running.value("tmux").toBool() || !installed("tmux"))
+                return withoutText(data);
+            // The pane this tmux client is showing, then its last lines.
+            const qint64 clientPid = qint64(running.value("foreground_pid").toDouble());
+            run("tmux", {"list-clients", "-F", "#{client_pid}\t#{pane_id}\t#{pane_current_path}\t#{pane_current_command}"},
+                [this, reply, data, clientPid, lines, withoutText](bool ok, const QByteArray &output) mutable {
+                QString pane;
+                for (const QByteArray &line : output.split('\n')) {
+                    const QList<QByteArray> cells = line.split('\t');
+                    if (ok && cells.size() >= 4 && cells[0].toLongLong() == clientPid) {
+                        pane = QString::fromUtf8(cells[1]);
+                        data["cwd"] = QString::fromUtf8(cells[2]);
+                        data["command"] = QString::fromUtf8(cells[3]);
+                    }
+                }
+                static const QRegularExpression paneId("^%\\d+$");
+                if (!paneId.match(pane).hasMatch())
+                    return withoutText(data);
+                run("tmux", {"capture-pane", "-p", "-J", "-S", QString::number(-lines), "-t", pane},
+                    [reply, data, withoutText](bool captured, const QByteArray &screen) mutable {
+                    if (!captured)
+                        return withoutText(data);
+                    const QString text = QString::fromUtf8(screen).trimmed();
+                    data["text_available"] = true;
+                    // The end is what matters in a terminal.
+                    data["text"] = text.right(MaxText);
+                    data["truncated"] = text.size() > MaxText;
+                    reply({{"ok", true}, {"data", data}});
+                });
+            });
+        });
+        return;
+    }
+
     if (name == "look_at_desktop" && input.value("region").toBool() && m_region) {
         // The user drags a box; slurp prints it the way grim takes it.
         run("slurp", {}, [this, reply](bool ok, const QByteArray &output) {
@@ -445,6 +590,55 @@ void Desktop::call(const QString &name, const QJsonObject &input, Reply reply) {
             run("hyprctl", {"dispatch", lua}, [reply, action](bool ok, const QByteArray &output) {
                 reply(ok ? QJsonObject{{"ok", true}, {"data", QJsonObject{{"done", action}}}}
                          : failure("internal", "Hyprland refused: " + QString::fromUtf8(output).trimmed().left(200)));
+            });
+        });
+        return;
+    }
+
+    if (name == "wait") {
+        const int ms = int(qBound(0.5, input.value("seconds").toDouble(2), 20.0) * 1000);
+        QTimer::singleShot(ms, this, [reply, ms] {
+            reply({{"ok", true}, {"data", QJsonObject{{"waited_seconds", ms / 1000.0}}}});
+        });
+        return;
+    }
+
+    if (name == "open_terminal") {
+        QStringList closest;
+        const QString folder = resolveFolder(input.value("folder").toString(), QDir::homePath(), &closest);
+        if (folder.isEmpty()) {
+            QJsonObject error = failure("not_found", closest.isEmpty()
+                ? "No folder by that name in the home folder. Ask the user where it is."
+                : "That folder isn't there. These have that name; use one if it is clearly the one meant, otherwise ask.");
+            if (!closest.isEmpty())
+                error["data"] = QJsonObject{{"closest", QJsonArray::fromStringList(closest)}};
+            return reply(error);
+        }
+        const QString command = input.value("command").toString().trimmed();
+        if (command.size() > 4000)
+            return reply(failure("bad_args", "The command is too long."));
+        // The terminals open now, so the new one can be told apart.
+        hyprland([this, reply, folder, command](const QJsonObject &failed, const QJsonArray &clients, const QJsonArray &) {
+            if (!failed.isEmpty())
+                return reply(failed);
+            QSet<QString> before;
+            for (const auto &client : clients)
+                before << client.toObject().value("address").toString();
+            const QString launcher = installed("uwsm-app") ? "uwsm-app" : "xdg-terminal-exec";
+            QStringList arguments = terminalArguments(folder, command);
+            if (launcher != "uwsm-app")
+                arguments = arguments.mid(2);
+            if (!QProcess::startDetached(launcher, arguments))
+                return reply(failure("internal", "The terminal couldn't be started."));
+            QString shown = folder;
+            shown.replace(0, QDir::homePath().size(), "~");
+            awaitWindow(before, 0, [reply, shown, command](const QJsonObject &window) {
+                QJsonObject data{{"folder", shown}, {"command", command}};
+                if (window.isEmpty())
+                    data["note"] = "The terminal was started but its window hasn't shown up yet; list_windows will find it.";
+                else
+                    data["window"] = window.value("address");
+                reply({{"ok", true}, {"data", data}});
             });
         });
         return;
@@ -542,6 +736,22 @@ void Desktop::call(const QString &name, const QJsonObject &input, Reply reply) {
                                     {"text", text.left(MaxText)},
                                     {"characters", int(text.size())},
                                     {"truncated", text.size() > MaxText}}}});
+    });
+}
+
+void Desktop::awaitWindow(const QSet<QString> &before, int tries, std::function<void(const QJsonObject &)> found) {
+    QTimer::singleShot(300, this, [this, before, tries, found] {
+        hyprland([this, before, tries, found](const QJsonObject &failed, const QJsonArray &clients, const QJsonArray &) {
+            for (const auto &value : clients) {
+                const QJsonObject client = value.toObject();
+                if (!before.contains(client.value("address").toString())
+                    && Terminal::isTerminal(client.value("class").toString()))
+                    return found(client);
+            }
+            if (!failed.isEmpty() || tries >= 20)
+                return found({});
+            awaitWindow(before, tries + 1, found);
+        });
     });
 }
 

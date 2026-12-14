@@ -131,6 +131,23 @@ QJsonObject parseRfidRead(const QString &output) {
 }
 
 QJsonObject parseIrReceive(const QString &output) {
+    // A signal the Flipper has no decoder for, or one asked for raw, comes
+    // as its timings: marks and spaces in microseconds, a mark first.
+    static const QRegularExpression raw(R"(RAW,\s*(\d+)\s*samples:\s*\r?\n\s*((?:\d+[ \t]+)*\d+)[ \t]*\r?\n)");
+    const auto timings = raw.match(output);
+    if (timings.hasMatch()) {
+        QJsonArray samples;
+        double total = 0;
+        for (const QString &sample : timings.captured(2).split(QRegularExpression("\\s+"), Qt::SkipEmptyParts)) {
+            if (samples.size() >= 1024)
+                break;
+            samples << sample.toInt();
+            total += sample.toInt();
+        }
+        return {{"kind", "ir"}, {"protocol", "RAW"}, {"samples", samples},
+                {"summary", QString("Raw infrared signal, %1 marks and spaces over %2 ms")
+                                .arg(samples.size()).arg(total / 1000, 0, 'f', 1)}};
+    }
     static const QRegularExpression line(R"(([A-Za-z][\w]*),\s*A:\s*0x([0-9A-Fa-f]+),\s*C:\s*0x([0-9A-Fa-f]+))");
     const auto match = line.match(output);
     if (!match.hasMatch())
@@ -529,6 +546,206 @@ QJsonObject parseKeyValues(const QString &output) {
         values[match.captured(1)] = match.captured(2);
     }
     return values;
+}
+
+QJsonObject assess(const QJsonObject &facts) {
+    const QString kind = facts.value("kind").toString();
+    const QString what = (facts.value("protocol").toString() + " " + facts.value("looks_like").toString()).toLower();
+    const auto verdict = [](const QString &level, const QString &security, const QString &why, const QString &advice) {
+        return QJsonObject{{"level", level}, {"security", security}, {"why", why}, {"advice", advice}};
+    };
+
+    if (kind == "rfid") {
+        if (what.contains("fdx"))
+            return verdict("info", "none",
+                           "An animal microchip: it carries an identity number and nothing else, readable by any "
+                           "125/134 kHz reader. It was never meant to keep anything out.",
+                           "Nothing to fix; just don't treat the number as a secret.");
+        return verdict("high", "none",
+                       "125 kHz proximity tags like this send the same fixed number to any reader that powers "
+                       "them. There is no authentication and no encryption, so the number can be read from a few "
+                       "centimetres away and written to a blank tag or replayed.",
+                       "For doors that matter, move to cards that authenticate both ways with keys unique to each "
+                       "card (DESFire EV2 or EV3, or similar), and don't accept a card on its number alone.");
+    }
+    if (kind == "nfc") {
+        if (what.contains("classic"))
+            return verdict("high", "Crypto-1, broken",
+                           "Mifare Classic guards its sectors with Crypto-1, a cipher that was broken in 2008. "
+                           "From one known or factory-default key the others can be recovered with public tools, "
+                           "and many cards are still issued with default keys.",
+                           "Plan a move to DESFire EV2/EV3 or Mifare Plus in security level 3. Until then, use "
+                           "keys unique to each card and don't trust the UID.");
+        if (what.contains("ultralight c"))
+            return verdict("medium", "3DES authentication, if switched on",
+                           "Ultralight C can demand a 3DES key before its memory is read or written, but it is "
+                           "often issued with that left off or with the default key.",
+                           "Check that authentication is on and the key is not the default.");
+        if (what.contains("ultralight") || what.contains("ntag"))
+            return verdict("high", "none, or a 32-bit password",
+                           "These tags have no cryptographic authentication. Their memory reads freely unless a "
+                           "32-bit password is set, and that password crosses the air unencrypted. A system that "
+                           "trusts the UID or plain memory can be copied onto a programmable tag.",
+                           "Fine for stickers and tickets of little value; for access, use a card that "
+                           "authenticates.");
+        if (what.contains("desfire"))
+            return verdict("low", "3DES or AES, both ways",
+                           "DESFire cards and readers prove themselves to each other before data moves. No "
+                           "practical public attack is known on EV1 and later when each card has its own keys; "
+                           "the original DESFire fell to a side-channel attack in 2011. The usual weak point is a "
+                           "system that only checks the UID, which is not a secret.",
+                           "Make sure the system authenticates to an application on the card, with keys unique "
+                           "to each card, rather than reading the UID.");
+        if (what.contains("plus"))
+            return verdict("medium", "depends on its security level",
+                           "Mifare Plus behaves like Mifare Classic, with its broken cipher, in security level "
+                           "1, and uses AES in level 3.",
+                           "Find out which level the cards are in; level 3 is the one to be at.");
+        if (what.contains("15693") || what.contains("icode") || what.contains("slix"))
+            return verdict("medium", "usually none",
+                           "Most ISO 15693 tags give their UID and memory to any reader, with at most password "
+                           "protection on some commands. Newer kinds (ICODE DNA) can authenticate with AES.",
+                           "If it guards anything, check which chip it is and whether its protection is on.");
+        if (what.contains("felica"))
+            return verdict("unknown", "depends on the variant",
+                           "FeliCa Standard cards authenticate both ways; the Lite kinds have much less.",
+                           "Find out which FeliCa it is before relying on it.");
+        return verdict("unknown", "not shown by this read",
+                       "This says how the card talks, not how it is secured: it could be a DESFire, a bank card, "
+                       "a passport or something simpler. What applications it holds would tell.",
+                       "Don't judge it from the UID. A system that accepts it on UID alone is weak whatever the "
+                       "card is.");
+    }
+    if (kind == "ir")
+        return verdict("info", "none, by design",
+                       "Infrared remotes send the same signal to anything in sight, with no authentication. "
+                       "Anything that sees a press can record it and send it again.",
+                       "That is fine for a TV and wrong for anything that should be restricted.");
+    if (kind == "subghz") {
+        QString heard;
+        for (const auto &band : facts.value("bands").toArray())
+            heard += band.toObject().value("heard").toString() + "\n";
+        static const QStringList rolling{"KeeLoq", "Security+", "Somfy", "FloR-S", "Nice FloR", "Atomo", "FAAC SLH",
+                                         "Alutech", "Kinggates", "Star Line", "BiSecur", "Hormann BiSecur"};
+        static const QStringList fixed{"Princeton", "CAME", "Nice FLO", "Linear", "Holtek", "GateTX", "Chamberlain",
+                                       "Ansonic", "SMC5326", "Doitrand", "BETT", "Clemsa", "Dooya", "Megacode",
+                                       "Phoenix"};
+        QStringList rollingHeard, fixedHeard;
+        for (const QString &name : rolling)
+            if (heard.contains(name, Qt::CaseInsensitive) && !rollingHeard.contains(name))
+                rollingHeard << name;
+        for (const QString &name : fixed) {
+            // "CAME Atomo" is the rolling one; plain CAME is fixed.
+            QString rest = heard;
+            if (name == "CAME")
+                rest.remove("CAME Atomo", Qt::CaseInsensitive);
+            if (rest.contains(name, Qt::CaseInsensitive))
+                fixedHeard << name;
+        }
+        if (!fixedHeard.isEmpty())
+            return verdict("high", "fixed code (" + fixedHeard.join(", ") + ")",
+                           "These remotes send the same code on every press, so anyone in radio range who hears "
+                           "one press can send it again."
+                               + (rollingHeard.isEmpty() ? QString() : " Rolling-code remotes were heard too: "
+                                                                        + rollingHeard.join(", ") + "."),
+                           "Replace fixed-code receivers that guard anything with a rolling-code system.");
+        if (!rollingHeard.isEmpty())
+            return verdict("low", "rolling code (" + rollingHeard.join(", ") + ")",
+                           "These remotes send a new code on every press, so a recorded press is not accepted a "
+                           "second time. Attacks exist in concept (blocking a press and using it later; leaked "
+                           "manufacturer keys for some older systems) but take far more than a recording.",
+                           "Nothing urgent. Keep spare remotes accounted for.");
+    }
+    return {};
+}
+
+QJsonObject compare(const QJsonObject &a, const QJsonObject &b) {
+    // What there is to say about one capture, as names and values in a
+    // fixed order.
+    const auto describe = [](const QJsonObject &facts) {
+        QList<QPair<QString, QString>> list;
+        const auto text = [](const QJsonValue &value) {
+            return value.isDouble() ? QString::number(value.toDouble(), 'g', 12) : value.toString();
+        };
+        for (const QString key : {"kind", "protocol"})
+            list << qMakePair(key, text(facts.value(key)));
+        const QJsonObject decoded = facts.value("decoded").toObject();
+        for (const QString &key : decoded.keys())
+            list << qMakePair(key, text(decoded.value(key)));
+        for (const QString key : {"raw_hex", "uid", "atqa", "sak"})
+            if (facts.contains(key))
+                list << qMakePair(QString(key == "raw_hex" ? "bytes" : key), text(facts.value(key)));
+        if (facts.contains("samples")) {
+            list << qMakePair(QString("marks and spaces"), QString::number(facts.value("samples").toArray().size()));
+        }
+        static const QRegularExpression key(R"(Key:\s*(?:0x)?([0-9A-Fa-f][0-9A-Fa-f ]{3,}))");
+        for (const auto &value : facts.value("bands").toArray()) {
+            const QJsonObject band = value.toObject();
+            const QString at = QString("%1 MHz").arg(band.value("frequency_mhz").toDouble(), 0, 'f', 2);
+            list << qMakePair("packets at " + at, QString::number(band.value("packets").toInt()));
+            QStringList keys;
+            auto matches = key.globalMatch(band.value("heard").toString());
+            while (matches.hasNext()) {
+                const QString found = matches.next().captured(1).remove(' ').toUpper();
+                if (!keys.contains(found) && keys.size() < 6)
+                    keys << found;
+            }
+            if (!keys.isEmpty())
+                list << qMakePair("keys at " + at, keys.join(" "));
+        }
+        return list;
+    };
+    const auto left = describe(a), right = describe(b);
+    QStringList names;
+    for (const auto &entry : left)
+        names << entry.first;
+    for (const auto &entry : right)
+        if (!names.contains(entry.first))
+            names << entry.first;
+    const auto valueOf = [](const QList<QPair<QString, QString>> &list, const QString &name) {
+        for (const auto &entry : list)
+            if (entry.first == name)
+                return entry.second;
+        return QString();
+    };
+    QJsonArray rows, differs;
+    bool identical = true;
+    for (const QString &name : names) {
+        const QString one = valueOf(left, name), other = valueOf(right, name);
+        rows << QJsonArray{name, one.isEmpty() ? QString("-") : one, other.isEmpty() ? QString("-") : other};
+        differs << (one != other);
+        identical = identical && one == other;
+    }
+    QJsonObject result{{"rows", rows}, {"differs", differs}};
+
+    // Bytes of the same length are compared bit by bit.
+    const QByteArray bytesA = QByteArray::fromHex(a.value("raw_hex").toString().toLatin1());
+    const QByteArray bytesB = QByteArray::fromHex(b.value("raw_hex").toString().toLatin1());
+    if (!bytesA.isEmpty() && bytesA.size() == bytesB.size()) {
+        int differing = 0;
+        for (qsizetype i = 0; i < bytesA.size(); ++i)
+            differing += qPopulationCount(quint8(bytesA[i] ^ bytesB[i]));
+        result["bits_total"] = int(bytesA.size() * 8);
+        result["bits_differing"] = differing;
+    }
+    // Recorded timings: the same press never lands on the same microsecond,
+    // so it is the size of the largest difference that tells.
+    const QJsonArray samplesA = a.value("samples").toArray(), samplesB = b.value("samples").toArray();
+    if (!samplesA.isEmpty() && samplesA.size() == samplesB.size()) {
+        double worst = 0;
+        for (int i = 0; i < samplesA.size(); ++i) {
+            const double one = samplesA[i].toDouble(), other = samplesB[i].toDouble();
+            worst = qMax(worst, qAbs(one - other) / qMax(1.0, qMax(one, other)));
+        }
+        result["timing_largest_difference_percent"] = qRound(worst * 100);
+        // Within a quarter is the same signal sent twice.
+        result["same_timing"] = worst <= 0.25;
+        identical = identical && worst <= 0.25;
+    } else if (!samplesA.isEmpty() || !samplesB.isEmpty()) {
+        identical = identical && samplesA.isEmpty() == samplesB.isEmpty() && samplesA.size() == samplesB.size();
+    }
+    result["identical"] = identical;
+    return result;
 }
 
 }

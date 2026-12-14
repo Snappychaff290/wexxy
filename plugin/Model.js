@@ -51,6 +51,16 @@ function parseState(line) {
     localModel: text(s.local && s.local.model, 60),
     confirmText: text(c.text, 200),
     confirmDetail: text(c.detail, 600),
+    // What the microphone hears, for the bars over the dolphin: at most 32
+    // numbers from 0 to 1. And the wait before a hands-free clip is sent,
+    // 1 down to 0, or -1 when it isn't counting.
+    levels: Array.isArray(s.levels) ? s.levels.slice(-32).map(function(v) {
+      var n = Number(v)
+      return n >= 0 && n <= 1 ? n : 0
+    }) : [],
+    sendIn: typeof s.send_in === "number" && s.send_in >= 0 && s.send_in <= 1 ? s.send_in : -1,
+    handsFree: s.hands_free === true,
+    conversation: s.conversation === true,
     flipper: f.connected === true
   }
 }

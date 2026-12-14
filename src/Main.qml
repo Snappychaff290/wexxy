@@ -70,6 +70,8 @@ ApplicationWindow {
     Shortcut { sequence: "W"; context: Qt.ApplicationShortcut; onActivated: backend.toggleWake() }
     Shortcut { sequence: "D"; context: Qt.ApplicationShortcut; onActivated: backend.toggleDesktop() }
     Shortcut { sequence: "L"; context: Qt.ApplicationShortcut; onActivated: backend.toggleLocal() }
+    Shortcut { sequence: "C"; context: Qt.ApplicationShortcut; onActivated: backend.toggleConversation() }
+    Shortcut { sequence: "T"; context: Qt.ApplicationShortcut; onActivated: backend.toggleWatch() }
     // While he is waiting for an OK, these answer him.
     Shortcut { sequence: "Return"; context: Qt.ApplicationShortcut; enabled: backend.confirmText !== "" && !input.activeFocus; onActivated: backend.answerConfirm("yes") }
     Shortcut { sequence: "A"; context: Qt.ApplicationShortcut; enabled: backend.confirmText !== ""; onActivated: backend.answerConfirm("always") }
@@ -155,6 +157,10 @@ ApplicationWindow {
                         mood: backend.mood
                         backlight: theme.accent
                         ink: "#0e0e10"
+                        // What the microphone hears, and the wait before a
+                        // hands-free clip is sent running out.
+                        levels: backend.micLevels
+                        countdown: backend.sendIn
                     }
                     Text {
                         Layout.fillWidth: true
@@ -225,6 +231,7 @@ ApplicationWindow {
                             verticalAlignment: Text.AlignVCenter
                             wrapMode: Text.WordWrap
                             text: backend.micProblem !== "" ? backend.micProblem
+                                : backend.mic === "recording" && backend.handsFree ? qsTr("Listening. I'll answer when you stop talking, or click to send now")
                                 : backend.mic === "recording" ? qsTr("Listening. Let go of Space, or click, to send")
                                 : backend.mic === "transcribing" ? qsTr("Working out what you said")
                                 : qsTr("Hold Space to talk, or click here")
@@ -412,6 +419,9 @@ ApplicationWindow {
                         : qsTr("Chirps from this computer"))
                         + (backend.wakeProblem !== "" ? " · " + backend.wakeProblem
                            : backend.wakeListening ? " · " + qsTr("Say “%1”").arg(backend.wakePhrase) : "")
+                        + (backend.conversation ? "" : " · " + qsTr("One question at a time"))
+                        + (backend.watching ? " · " + qsTr("Watching for tags") : "")
+                        + (backend.project !== "" ? " · " + qsTr("Project: %1").arg(backend.project) : "")
                     color: backend.muted || backend.wakeProblem !== "" ? theme.accent : win.faint
                     font.family: win.mono
                     font.pixelSize: 12
@@ -443,7 +453,7 @@ ApplicationWindow {
 
             Rectangle {
                 anchors.centerIn: parent
-                width: Math.min(parent.width - 48, 520)
+                width: Math.min(parent.width - 48, backend.confirmDiff.length > 0 ? 760 : 520)
                 height: confirmColumn.implicitHeight + 40
                 color: win.panel
                 radius: theme.radius
@@ -463,9 +473,35 @@ ApplicationWindow {
                         font.bold: true
                         wrapMode: Text.WordWrap
                     }
+                    // A change to a file: the diff he wants to make.
+                    Flickable {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Math.min(diffColumn.implicitHeight, keys.height - 260)
+                        visible: backend.confirmDiff.length > 0
+                        contentHeight: diffColumn.implicitHeight
+                        boundsBehavior: Flickable.StopAtBounds
+                        clip: true
+                        Column {
+                            id: diffColumn
+                            width: parent.width
+                            Repeater {
+                                model: backend.confirmDiff
+                                Text {
+                                    required property var modelData
+                                    width: diffColumn.width
+                                    textFormat: Text.PlainText
+                                    text: (modelData[2] || "").padStart(4) + " " + modelData[0] + " " + modelData[1]
+                                    color: modelData[0] === "+" ? "#7bd88f" : modelData[0] === "-" ? "#ff7b72" : win.faint
+                                    font.family: win.mono
+                                    font.pixelSize: 13
+                                    wrapMode: Text.WrapAnywhere
+                                }
+                            }
+                        }
+                    }
                     Text {
                         Layout.fillWidth: true
-                        visible: backend.confirmDetail !== ""
+                        visible: backend.confirmDetail !== "" && backend.confirmDiff.length === 0
                         textFormat: Text.PlainText
                         text: backend.confirmDetail
                         color: win.ink
@@ -483,7 +519,7 @@ ApplicationWindow {
                                 { key: "Enter", label: qsTr("Yes, once"), answer: "yes" },
                                 { key: "A", label: qsTr("Always for this kind"), answer: "always" },
                                 { key: "N", label: qsTr("No"), answer: "no" }
-                            ]
+                            ].filter(function(choice) { return choice.answer !== "always" || backend.confirmDiff.length === 0 })
                             Rectangle {
                                 required property var modelData
                                 width: answerText.implicitWidth + 24
@@ -530,7 +566,7 @@ ApplicationWindow {
                     columnSpacing: 20
                     rowSpacing: 8
                     Repeater {
-                        model: ["Space", "/", "Esc", "Tab", "↑ ↓", "1 2 3", "Y", "M", "F", "W", "D", "L", "?", "Q"]
+                        model: ["Space", "/", "Esc", "Tab", "↑ ↓", "1 2 3", "Y", "M", "F", "W", "C", "T", "D", "L", "?", "Q"]
                         Text {
                             required property string modelData
                             required property int index
@@ -550,6 +586,8 @@ ApplicationWindow {
                             qsTr("Copy the card as Markdown"), qsTr("Mute the chirps"),
                             qsTr("Chirp from the Flipper or this computer"),
                             qsTr("Turn the wake word on or off"),
+                            qsTr("Keep listening while and after he answers, or not"),
+                            qsTr("Watch for tags on the Flipper, or stop"),
                             qsTr("Let him see your screen, or not"),
                             qsTr("Think with Claude or your local model"),
                             qsTr("Show these keys"), qsTr("Quit")

@@ -10,17 +10,24 @@
 
 #include "analysis.h"
 #include "backend.h"
+#include "events.h"
 #include "brain.h"
 #include "captures.h"
 #include "chirp.h"
+#include "ducker.h"
 #include "flipper.h"
 #include "lcd.h"
 #include "notes.h"
+#include "project.h"
 #include "sandbox.h"
+#include "scope.h"
+#include "spotify.h"
+#include "terminal.h"
 #include "theme.h"
 #include "translator.h"
 #include "voice.h"
 #include "wake.h"
+#include "websearch.h"
 
 // Stands in for the Flipper's serial port: answers each command the way the
 // CLI does, with the echo, the output, and the prompt. Commands that run
@@ -205,6 +212,28 @@ class WexxyTests : public QObject {
     Q_OBJECT
 
 private slots:
+    // --- ducking other apps while listening ---
+
+    void duckingLowersOnlyOtherPlayingApps()
+    {
+        const auto input = [](int index, const QJsonObject &properties, bool corked = false) {
+            return QJsonObject{{"index", index}, {"corked", corked}, {"mute", false},
+                               {"volume", QJsonObject{{"front-left", QJsonObject{{"value", 65536}}},
+                                                      {"front-right", QJsonObject{{"value", 32768}}}}},
+                               {"properties", properties}};
+        };
+        const QJsonArray inputs{
+            input(1, {{"application.name", "Spotify"}}),
+            input(2, {{"application.process.id", "4242"}}),
+            input(3, {{"application.name", "wexxy"}}),
+            input(4, {{"application.name", "Firefox"}}, true),
+        };
+        const QList<Ducker::Stream> streams = Ducker::others(inputs, 4242, "wexxy");
+        QCOMPARE(streams.size(), 1);
+        QCOMPARE(streams[0].index, 1);
+        QCOMPARE(streams[0].volumes, (QList<int>{65536, 32768}));
+    }
+
     // --- chirp voice ---
 
     void syllablesSplitOnVowelGroups()
@@ -499,6 +528,327 @@ private slots:
         QVERIFY(!request.contains("output_config"));
         QVERIFY(!request.contains("fallbacks"));
         QCOMPARE(request.value("model").toString(), QString("gemma4:26b"));
+    }
+
+    void webSearchReadsAResultsPage()
+    {
+        const QString page =
+            "<div class=\"result result--ad\"><h2><a rel=\"nofollow\" class=\"result__a\" "
+            "href=\"//duckduckgo.com/y.js?ad_domain=shop.example&amp;u3=x\">Buy tags</a></h2>"
+            "<a class=\"result__snippet\" href=\"#\">An advert.</a></div>"
+            "<div class=\"result\"><h2><a rel=\"nofollow\" class=\"result__a\" "
+            "href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fem4100%3Fa%3D1%26b%3D2&amp;rut=abc\">"
+            "<span class=\"result__type\">PDF</span> EM4100 &amp; friends</a></h2>"
+            "<a class=\"result__snippet\" href=\"#\">A <b>read-only</b>\n   125&nbsp;kHz tag.</a></div>"
+            "<div class=\"result\"><h2><a class=\"result__a\" href=\"javascript:alert(1)\">Bad</a></h2></div>"
+            "<div class=\"result\"><h2><a class=\"result__a\" href=\"https://plain.example/page\">No snippet</a></h2></div>";
+        const QJsonArray results = WebSearch::parse(page);
+        QCOMPARE(results.size(), 2);
+        QCOMPARE(results[0].toObject().value("title").toString(), QString("PDF EM4100 & friends"));
+        QCOMPARE(results[0].toObject().value("url").toString(), QString("https://example.com/em4100?a=1&b=2"));
+        QCOMPARE(results[0].toObject().value("snippet").toString(), QString("A read-only 125 kHz tag."));
+        QCOMPARE(results[1].toObject().value("url").toString(), QString("https://plain.example/page"));
+        QCOMPARE(results[1].toObject().value("snippet").toString(), QString());
+
+        // Never more than the model is promised, and never a long title.
+        QString many;
+        for (int i = 0; i < 20; ++i)
+            many += QString("<a class=\"result__a\" href=\"https://example.com/%1\">%2</a>").arg(i).arg(QString(500, 'x'));
+        const QJsonArray capped = WebSearch::parse(many);
+        QCOMPARE(capped.size(), int(WebSearch::MaxResults));
+        QCOMPARE(capped[0].toObject().value("title").toString().size(), int(WebSearch::MaxTitle));
+    }
+
+    void webSearchAsksTheSearchEngine()
+    {
+        // A results page served from here, standing in for the search engine.
+        QTcpServer engine;
+        QVERIFY(engine.listen(QHostAddress::LocalHost));
+        QByteArray body = "<a class=\"result__a\" href=\"https://example.com/a\">Found it</a>"
+                          "<a class=\"result__snippet\" href=\"#\">The answer.</a>";
+        QList<QByteArray> asked;
+        connect(&engine, &QTcpServer::newConnection, this, [&] {
+            QTcpSocket *socket = engine.nextPendingConnection();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, this, [&, socket] {
+                const QByteArray head = socket->readAll();
+                asked << head.left(head.indexOf("\r\n"));
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+        WebSearch search(QString("http://127.0.0.1:%1/html/").arg(engine.serverPort()));
+        QList<QJsonObject> replies;
+        const auto keep = [&replies](const QJsonObject &reply) { replies << reply; };
+
+        search.search({{"query", "  "}}, keep);
+        QCOMPARE(replies.size(), 1);
+        QCOMPARE(replies[0].value("error").toObject().value("code").toString(), QString("bad_args"));
+        QVERIFY(asked.isEmpty());
+
+        search.search({{"query", " em4100  pinout & timing "}}, keep);
+        QTRY_COMPARE(replies.size(), 2);
+        QCOMPARE(asked.size(), 1);
+        QCOMPARE(asked[0], QByteArray("GET /html/?q=em4100%20pinout%20%26%20timing HTTP/1.1"));
+        QVERIFY(replies[1].value("ok").toBool());
+        const QJsonObject data = replies[1].value("data").toObject();
+        QCOMPARE(data.value("query").toString(), QString("em4100 pinout & timing"));
+        QCOMPARE(data.value("results").toArray().size(), 1);
+        QCOMPARE(data.value("results").toArray()[0].toObject().value("snippet").toString(), QString("The answer."));
+
+        // A challenge page instead of results is a failure, not "nothing found".
+        body = "<form id=\"challenge-form\" action=\"//duckduckgo.com/anomaly.js\"></form>";
+        search.search({{"query", "again"}}, keep);
+        QTRY_COMPARE(replies.size(), 3);
+        QCOMPARE(replies[2].value("error").toObject().value("code").toString(), QString("blocked"));
+
+        // Three searches a turn, as on Claude's servers; a new turn starts over.
+        body = "<p>No results.</p>";
+        search.search({{"query", "third"}}, keep);
+        QTRY_COMPARE(replies.size(), 4);
+        QVERIFY(replies[3].value("ok").toBool());
+        QVERIFY(replies[3].value("data").toObject().value("results").toArray().isEmpty());
+        search.search({{"query", "fourth"}}, keep);
+        QCOMPARE(replies.size(), 5);
+        QCOMPARE(replies[4].value("error").toObject().value("code").toString(), QString("limit"));
+        QCOMPARE(asked.size(), 3);
+        search.startTurn();
+        search.search({{"query", "fifth"}}, keep);
+        QTRY_COMPARE(replies.size(), 6);
+        QCOMPARE(asked.size(), 4);
+    }
+
+    void aWebPageBecomesPlainText()
+    {
+        QString title;
+        const QString text = WebSearch::pageText(
+            "<html><head><title> EM4100 &amp; you </title><style>p { color: red }</style>"
+            "<script>var secret = 'not shown';</script></head><body><!-- hidden note -->"
+            "<h1>Reading   tags</h1><p>The tag sends <b>64 bits</b>.</p><script>alert('x')</script>"
+            "<noscript>Turn JavaScript on</noscript><p>Second<br>paragraph.<img src=\"a.png\"></p>"
+            "<svg><text>drawn</text></svg></body></html>", &title);
+        QCOMPARE(title, QString("EM4100 & you"));
+        QVERIFY(text.contains("Reading tags"));
+        QVERIFY(text.contains("The tag sends 64 bits."));
+        QVERIFY(text.contains("Second\nparagraph."));
+        for (const char *unseen : {"secret", "alert", "color", "hidden note", "JavaScript", "drawn", "EM4100"})
+            QVERIFY2(!text.contains(unseen), unseen);
+        QVERIFY(!text.contains("\n\n\n"));
+        QVERIFY(!text.contains(QChar(0xfffc)));
+
+        // Menus and footers don't eat the few thousand characters he gets.
+        const QString article = QString("The EM4100 is a read-only tag. ").repeated(20).trimmed();
+        const QString site = "<body><nav><a href=\"/\">Home</a><a href=\"/shop\">Shop</a></nav><header>Big Site</header>"
+                             "<main><aside>Related links</aside><h1>Tags</h1><p>" + article + "</p></main>"
+                             "<footer>Copyright</footer></body>";
+        QCOMPARE(WebSearch::pageText(site), QString("Tags\n" + article));
+        // No <main>: the navigation still goes.
+        QString plainSite = site;
+        plainSite.replace("main>", "div>").replace("<main", "<div");
+        QCOMPARE(WebSearch::pageText(plainSite), QString("Related links\nTags\n" + article).remove("Related links\n"));
+        // A page that is only a menu is still read rather than called empty.
+        QCOMPARE(WebSearch::pageText("<body><nav>Home Shop</nav></body>"), QString("Home Shop"));
+    }
+
+    void addressesAtHomeAreNotFetched()
+    {
+        for (const char *address : {"127.0.0.1", "127.8.9.1", "10.0.0.5", "172.16.3.4", "192.168.1.1", "169.254.169.254",
+                                    "100.100.100.100", "0.0.0.0", "::1", "::", "fe80::1", "fd00::1", "::ffff:192.168.1.1",
+                                    "::ffff:127.0.0.1", "224.0.0.1", "255.255.255.255"})
+            QVERIFY2(WebSearch::isPrivate(QHostAddress(QString(address))), address);
+        for (const char *address : {"1.1.1.1", "93.184.216.34", "172.32.0.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"})
+            QVERIFY2(!WebSearch::isPrivate(QHostAddress(QString(address))), address);
+    }
+
+    void webFetchReadsOnlyWhatHeWasGiven()
+    {
+        // A small web, served from here.
+        QTcpServer site;
+        QVERIFY(site.listen(QHostAddress::LocalHost));
+        const QString base = QString("http://127.0.0.1:%1").arg(site.serverPort());
+        QString longText;
+        for (int i = 0; i < 400; ++i)
+            longText += QString("Line %1 of the long page, with a little padding.\n").arg(i);
+        QStringList asked;
+        connect(&site, &QTcpServer::newConnection, this, [&] {
+            QTcpSocket *socket = site.nextPendingConnection();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, this, [&, socket] {
+                const QByteArray head = socket->readAll();
+                const QString path = QString::fromUtf8(head.left(head.indexOf("\r\n"))).section(' ', 1, 1);
+                asked << path;
+                QByteArray status = "200 OK", type = "text/html; charset=utf-8", body, extra;
+                if (path == "/page") body = "<html><head><title>The page</title></head><body><p>Hello from the page.</p></body></html>";
+                else if (path == "/moved") { status = "302 Found"; extra = "Location: /page\r\n"; }
+                else if (path == "/loop") { status = "302 Found"; extra = "Location: /loop\r\n"; }
+                else if (path == "/away") { status = "302 Found"; extra = "Location: file:///etc/passwd\r\n"; }
+                else if (path == "/long") { type = "text/plain"; body = longText.toUtf8(); }
+                else if (path == "/latin") { type = "text/plain; charset=iso-8859-1"; body = "sm\xf8rrebr\xf8""d"; }
+                else if (path == "/image") { type = "image/png"; body = "\x89PNG"; }
+                else if (path == "/doc.pdf") { type = "application/pdf"; body = "%PDF-1.7 pretend"; }
+                else if (path == "/blank") body = "<html><body><script>render()</script></body></html>";
+                else { status = "404 Not Found"; body = "nope"; }
+                socket->write("HTTP/1.1 " + status + "\r\nContent-Type: " + type + "\r\n" + extra
+                              + "Connection: close\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+
+        WebSearch web("http://127.0.0.1:1/unused");
+        QList<QJsonObject> replies;
+        const auto keep = [&replies](const QJsonObject &reply) { replies << reply; };
+        const auto code = [&replies] { return replies.last().value("error").toObject().value("code").toString(); };
+        const auto data = [&replies] { return replies.last().value("data").toObject(); };
+        const auto fetch = [&](const QString &path, int offset = 0) {
+            const int before = replies.size();
+            web.fetch({{"url", base + path}, {"offset", offset}}, keep);
+            QTRY_COMPARE(replies.size(), before + 1);
+        };
+
+        // Nothing he wasn't given, and nothing that isn't a web address.
+        fetch("/page");
+        QCOMPARE(code(), QString("not_allowed"));
+        web.fetch({{"url", "file:///etc/passwd"}}, keep);
+        QCOMPARE(code(), QString("bad_args"));
+        QVERIFY(asked.isEmpty());
+
+        // The user gave these, with the punctuation people put after links.
+        web.startTurn(QString("read %1/page, then (%1/moved) and %1/long.").arg(base));
+        QVERIFY(web.mayFetch(base + "/page"));
+        QVERIFY(web.mayFetch(base + "/page#top"));
+        QVERIFY(!web.mayFetch(base + "/page?x=1"));
+
+        // On this machine, so refused before anything is asked of it.
+        fetch("/page");
+        QCOMPARE(code(), QString("not_allowed"));
+        QVERIFY(asked.isEmpty());
+
+        web.startTurn();
+        web.setAllowPrivate(true);
+        fetch("/page");
+        QVERIFY(replies.last().value("ok").toBool());
+        QCOMPARE(data().value("title").toString(), QString("The page"));
+        QCOMPARE(data().value("text").toString(), QString("Hello from the page."));
+        QVERIFY(!data().contains("next_offset"));
+
+        // A redirect is followed, and the page is his under the address he asked for.
+        fetch("/moved");
+        QCOMPARE(data().value("text").toString(), QString("Hello from the page."));
+        QVERIFY(data().value("url").toString().endsWith("/page"));
+        QCOMPARE(asked, QStringList({"/page", "/moved", "/page"}));
+
+        // A long page comes a piece at a time, and reading on doesn't fetch again.
+        fetch("/long");
+        const int next = data().value("next_offset").toInt();
+        QVERIFY(next > WebSearch::MaxPage / 2 && next <= WebSearch::MaxPage);
+        QVERIFY(data().value("text").toString().startsWith("Line 0 of"));
+        QCOMPARE(data().value("length").toInt(), int(longText.trimmed().size()));
+        const int requests = asked.size();
+        fetch("/long", next);
+        QVERIFY(replies.last().value("ok").toBool());
+        QCOMPARE(data().value("offset").toInt(), next);
+        QVERIFY(data().value("text").toString().startsWith("Line "));
+        QCOMPARE(asked.size(), requests);
+        fetch("/long", 10 * 1000 * 1000);
+        QCOMPARE(code(), QString("bad_args"));
+
+        // Three pages a turn.
+        fetch("/page");
+        QCOMPARE(code(), QString("limit"));
+        QCOMPARE(asked.size(), requests);
+
+        web.startTurn(QString("%1/loop %1/away %1/image").arg(base));
+        fetch("/loop");
+        QCOMPARE(code(), QString("failed"));
+        QCOMPARE(asked.count("/loop"), WebSearch::MaxRedirects + 1);
+        fetch("/away");
+        QCOMPARE(code(), QString("not_allowed"));
+        fetch("/image");
+        QCOMPARE(code(), QString("not_supported"));
+
+        web.startTurn(QString("%1/latin %1/blank %1/gone").arg(base));
+        fetch("/latin");
+        QCOMPARE(data().value("text").toString(), QString::fromUtf8("smørrebrød"));
+        fetch("/blank");
+        QCOMPARE(code(), QString("empty"));
+        fetch("/gone");
+        QCOMPARE(code(), QString("failed"));
+
+        // A PDF goes to whoever can read PDFs, or is turned away.
+        web.startTurn(base + "/doc.pdf");
+        fetch("/doc.pdf");
+        QCOMPARE(code(), QString("not_supported"));
+        QByteArray handed;
+        web.setPdfReader([&handed](const QByteArray &pdf, std::function<void(const QString &)> read) {
+            handed = pdf;
+            read("Page one\n\n\n\nof the datasheet.");
+        });
+        fetch("/doc.pdf");
+        QCOMPARE(handed, QByteArray("%PDF-1.7 pretend"));
+        QCOMPARE(data().value("title").toString(), QString("doc.pdf"));
+        QCOMPARE(data().value("text").toString(), QString("Page one\n\nof the datasheet."));
+    }
+
+    void searchResultsMayBeFetched()
+    {
+        QTcpServer engine;
+        QVERIFY(engine.listen(QHostAddress::LocalHost));
+        connect(&engine, &QTcpServer::newConnection, this, [&] {
+            QTcpSocket *socket = engine.nextPendingConnection();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, this, [socket] {
+                socket->readAll();
+                const QByteArray body = "<a class=\"result__a\" href=\"https://example.com/found\">Found it</a>";
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+        WebSearch web(QString("http://127.0.0.1:%1/").arg(engine.serverPort()));
+        QVERIFY(!web.mayFetch("https://example.com/found"));
+        bool done = false;
+        web.search({{"query", "anything"}}, [&done](const QJsonObject &) { done = true; });
+        QTRY_VERIFY(done);
+        QVERIFY(web.mayFetch("https://example.com/found"));
+        QVERIFY(!web.mayFetch("https://example.com/other"));
+        // Still his in a later turn of the same conversation.
+        web.startTurn("and now?");
+        QVERIFY(web.mayFetch("https://example.com/found"));
+    }
+
+    void aLocalModelIsOfferedItsOwnWebSearch()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.path(), false);
+        const auto webTool = [&backend] {
+            for (const auto &tool : backend.tools())
+                if (tool.toObject().value("name").toString() == "web_search")
+                    return tool.toObject();
+            return QJsonObject();
+        };
+        QVERIFY(webTool().isEmpty()); // off until switched on
+        backend.setWeb(true);
+        QCOMPARE(webTool().value("type").toString(), QString("web_search_20260209"));
+        backend.setLocal(true);
+        // No type: one Wexxy runs himself, so it survives the local request.
+        QVERIFY(!webTool().contains("type"));
+        QVERIFY(webTool().contains("input_schema"));
+        const QJsonArray offered = Brain::buildRequest("gemma4:26b", "system", backend.tools(), {}, true).value("tools").toArray();
+        QStringList names;
+        for (const auto &tool : offered)
+            names << tool.toObject().value("name").toString();
+        QVERIFY(names.contains("web_search"));
+        QVERIFY(names.contains("web_fetch"));
+        backend.setLocal(false);
+        // On Claude both are his servers' to run.
+        QStringList types;
+        for (const auto &tool : backend.tools())
+            if (tool.toObject().contains("type"))
+                types << tool.toObject().value("type").toString();
+        QCOMPARE(types, QStringList({"web_search_20260209", "web_fetch_20260209"}));
+        backend.setWeb(false);
+        QVERIFY(webTool().isEmpty());
     }
 
     void localRepliesAreMended()
@@ -1627,6 +1977,225 @@ private slots:
         QCOMPARE(backend.cards().last().toMap().value("rows").toList().size(), 2);
     }
 
+    void heJotsOnTheUsersNotepad()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.path(), false);
+        const auto pad = [&backend] {
+            QFile file(backend.notepadPath());
+            return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+        };
+        QJsonObject result;
+        const auto jot = [&](const QString &note) {
+            backend.runTool("jot", {{"note", note}}, [&result](const QJsonObject &r) { result = r; });
+            return result.value("ok").toBool();
+        };
+        // Onto whatever the user has typed in the tray since, never over it.
+        write(backend.notepadPath(), "Buy a CR2032");
+        QVERIFY(jot("  The garage fob is  433.92 MHz. "));
+        QCOMPARE(pad(), QString("Buy a CR2032\n- The garage fob is 433.92 MHz.\n"));
+        write(backend.notepadPath(), "Call Sam\n");
+        QVERIFY(jot("Second"));
+        QCOMPARE(pad(), QString("Call Sam\n- Second\n"));
+        QVERIFY(!jot(QString(501, 'a')));
+        QVERIFY(!jot(" "));
+        backend.show({{"mood", "happy"}, {"line", "Written down!"}});
+        QCOMPARE(backend.cards().last().toMap().value("rows").toList().size(), 2);
+        write(backend.notepadPath(), QByteArray(Notes::MaxPad, 'x'));
+        QVERIFY(!jot("One more"));
+        QVERIFY(result.value("error").toObject().value("message").toString().contains("full"));
+    }
+
+    void heWritesAppsForTheSandboxTab()
+    {
+        if (!TrayApps::available())
+            QSKIP("The snappy.sandbox plugin isn't installed here.");
+        QTemporaryDir dir;
+        Backend backend(dir.path(), false);
+        const QString folder = backend.trayAppsDirectory();
+        const QString good = "TITLE = \"Name picker\"\nLIVE = False\n"
+                             "FIELDS = [{\"key\": \"names\", \"label\": \"Names\", \"type\": \"text\"}]\n\n"
+                             "import random\n\ndef run(names):\n    return random.choice(names.split(\",\"))";
+        QJsonObject result;
+        bool answered = false;
+        const auto write = [&](const QString &name, const QString &code) {
+            answered = false;
+            backend.runTool("tray_app_write", {{"name", name}, {"code", code}}, [&](const QJsonObject &r) {
+                result = r;
+                answered = true;
+            });
+        };
+        const auto message = [&result] { return result.value("error").toObject().value("message").toString(); };
+
+        // Nothing is written until the user says yes, and nothing on a no.
+        // (He is asked once the app has been tried in the sandbox.)
+        write("name-picker", good);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.confirmText().isEmpty(), 20000);
+        QVERIFY(!answered);
+        QVERIFY(backend.confirmText().contains("Name picker"));
+        QVERIFY(!QFileInfo::exists(folder + "/name-picker.py"));
+        backend.answerConfirm("no");
+        QVERIFY(answered && !result.value("ok").toBool());
+        QVERIFY(!QFileInfo::exists(folder + "/name-picker.py"));
+
+        write("name-picker", good);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.confirmText().isEmpty(), 20000);
+        backend.answerConfirm("yes");
+        QVERIFY(answered && result.value("ok").toBool());
+        QCOMPARE(result.value("data").toObject().value("replaced").toBool(), false);
+        QFile file(folder + "/name-picker.py");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(file.readAll()), good + "\n");
+
+        // What wouldn't work as an app is sent back to be fixed, unasked.
+        write("broken", "TITLE = \"x\"\ndef run(:\n");
+        QVERIFY(answered && message().contains("SyntaxError"));
+        write("mismatch", QString(good).replace("run(names)", "run(text)"));
+        QVERIFY(answered && message().contains("no parameter"));
+        write("window", "import tkinter\n" + good);
+        QVERIFY(answered && message().contains("window"));
+        write("../escape", good);
+        QVERIFY(answered && message().contains("name"));
+        write("Bad Name", good);
+        QVERIFY(answered && !result.value("ok").toBool());
+        write("huge", good + QString(TrayApps::MaxCode, '#'));
+        QVERIFY(answered && message().contains("at most"));
+        QCOMPARE(QDir(folder).entryList({"*.py"}).size(), 1);
+        QVERIFY(!QFileInfo::exists(dir.path() + "/escape.py"));
+
+        // He can list them and read one back, to change it.
+        backend.runTool("tray_apps", {}, [&result](const QJsonObject &r) { result = r; });
+        const QJsonArray apps = result.value("data").toObject().value("apps").toArray();
+        QCOMPARE(apps.size(), 1);
+        QCOMPARE(apps.at(0).toObject().value("title").toString(), QString("Name picker"));
+        backend.runTool("tray_apps", {{"name", "name-picker"}}, [&result](const QJsonObject &r) { result = r; });
+        QCOMPARE(result.value("data").toObject().value("code").toString(), good + "\n");
+        backend.runTool("tray_apps", {{"name", "../notepad"}}, [&result](const QJsonObject &r) { result = r; });
+        QVERIFY(!result.value("ok").toBool());
+
+        write("name-picker", QString(good).replace("Name picker", "Picker two"));
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.confirmText().isEmpty(), 20000);
+        QVERIFY(backend.confirmText().contains("name-picker.py"));
+        backend.answerConfirm("yes");
+        QCOMPARE(result.value("data").toObject().value("replaced").toBool(), true);
+        QCOMPARE(TrayApps::list(folder).at(0).toObject().value("title").toString(), QString("Picker two"));
+
+        // An app that draws is tried in the sandbox before the user is asked:
+        // a call the drawing library doesn't have comes back to be fixed.
+        if (QStandardPaths::findExecutable("bwrap").isEmpty())
+            QSKIP("The trial run needs bubblewrap.");
+        const QString draws = "TITLE = \"Dot\"\nFIELDS = [{\"key\": \"n\", \"type\": \"number\", \"default\": \"3\"}]\n"
+                              "from sandbox import Canvas\n\ndef run(n):\n    c = Canvas(100, 100)\n"
+                              "    c.circle(50, 50, 10 * n, fill=\"accent\")\n    c.text(50, 50, n, color=\"bg\")\n"
+                              "    return c, {\"n\": n}\n";
+        write("dot", QString(draws).replace("color=\"bg\"", "fill=\"bg\""));
+        QTRY_VERIFY_WITH_TIMEOUT(answered, 20000);
+        QVERIFY(backend.confirmText().isEmpty());
+        QVERIFY2(message().contains("TypeError") && message().contains("default field values"), qPrintable(message()));
+        QVERIFY(!QFileInfo::exists(folder + "/dot.py"));
+        write("dot", draws);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.confirmText().isEmpty(), 20000);
+        backend.answerConfirm("yes");
+        QVERIFY(answered && result.value("ok").toBool());
+        QCOMPARE(result.value("data").toObject().value("trial").toString(), QString("with its defaults it showed a picture and rows"));
+        // The app in the guide he learns from is itself a working one.
+        const QString guide = TrayApps::guide();
+        const int from = guide.indexOf("TITLE = "), to = guide.indexOf("\nFields and run():");
+        QVERIFY(from > 0 && to > from);
+        write("name-wheel", guide.mid(from, to - from));
+        QTRY_VERIFY_WITH_TIMEOUT(answered || !backend.confirmText().isEmpty(), 20000);
+        QVERIFY2(!answered, qPrintable(message()));
+        backend.answerConfirm("yes");
+        QCOMPARE(result.value("data").toObject().value("trial").toString(), QString("with its defaults it showed an animated picture and an answer"));
+        // One that plays frames forever is tried for a few frames, not until it ends.
+        const QString plays = "TITLE = \"Tick\"\nFPS = 20\nFIELDS = [{\"key\": \"n\", \"type\": \"number\", \"default\": \"2\"}]\n"
+                              "from sandbox import Canvas\n\ndef run(n):\n    t = 0\n    while True:\n"
+                              "        c = Canvas(100, 100)\n        c.circle(50, 50, 5 + t % 40, fill=\"accent\")\n"
+                              "        yield c\n        t += n\n";
+        write("tick", plays);
+        QTRY_VERIFY_WITH_TIMEOUT(answered || !backend.confirmText().isEmpty(), 20000);
+        QVERIFY2(!answered, qPrintable(message()));
+        backend.answerConfirm("yes");
+        QCOMPARE(result.value("data").toObject().value("trial").toString(), QString("with its defaults it showed frames of a picture"));
+        // A frame that fails comes back to be fixed, as a still one does.
+        write("tick", QString(plays).replace("t % 40", "t % 40 + missing"));
+        QTRY_VERIFY_WITH_TIMEOUT(answered, 20000);
+        QVERIFY2(message().contains("NameError"), qPrintable(message()));
+        // A tween the library refuses does too.
+        write("tick", QString(draws).replace("fill=\"accent\")", "fill=\"accent\").animate(\"spin\", 1)"));
+        QTRY_VERIFY_WITH_TIMEOUT(answered, 20000);
+        QVERIFY2(message().contains("can't animate"), qPrintable(message()));
+        // One that can only fail there (no network, no home) can be let through.
+        const QString needsHome = "TITLE = \"Home\"\nimport os\n\ndef run():\n"
+                                  "    return len(os.listdir(\"" + dir.path() + "\"))\n";
+        write("home", needsHome);
+        QTRY_VERIFY_WITH_TIMEOUT(answered, 20000);
+        QVERIFY2(message().contains("untested"), qPrintable(message()));
+        answered = false;
+        backend.runTool("tray_app_write", {{"name", "home"}, {"code", needsHome}, {"untested", true}},
+                        [&](const QJsonObject &r) { result = r; answered = true; });
+        QVERIFY(backend.confirmText().contains("Home"));
+        backend.answerConfirm("yes");
+        QVERIFY(result.value("ok").toBool());
+        QCOMPARE(result.value("data").toObject().value("trial").toString(), QString("not tried"));
+        // The trial leaves nothing behind in his scratch folder.
+        result = {};
+        backend.runTool("run_command", {{"command", "ls -A | grep -c tray"}}, [&result](const QJsonObject &r) { result = r; });
+        QTRY_VERIFY_WITH_TIMEOUT(!result.isEmpty(), 20000);
+        QVERIFY2(QJsonDocument(result).toJson().contains("\"0\\n"), QJsonDocument(result).toJson().constData());
+
+        // The tray is told which app to open, with a stamp so it looks again.
+        TrayApps::reveal(dir.path() + "/state/last", "name-picker");
+        QFile state(dir.path() + "/state/last");
+        QVERIFY(state.open(QIODevice::ReadOnly));
+        const QStringList lines = QString::fromUtf8(state.readAll()).split('\n');
+        QCOMPARE(lines.value(0), QString("name-picker"));
+        QCOMPARE(lines.value(1), QString("open"));
+        QVERIFY(lines.value(2).toLongLong() > 0);
+    }
+
+    void spotifyPlaysOnlyWellFormedIds()
+    {
+        QString error;
+        QCOMPARE(Spotify::playArguments({{"kind", "track"}, {"id", "2JiDi0qAXsPwhPqA2qaKGt"},
+                                         {"then_ids", QJsonArray{"abc123"}}}, &error),
+                 QStringList({"play-tracks", "2JiDi0qAXsPwhPqA2qaKGt", "abc123"}));
+        QCOMPARE(Spotify::playArguments({{"kind", "album"}, {"id", "1TkbyIkf6GSrO5e7gWS4AM"},
+                                         {"start_track_id", "2JiDi0qAXsPwhPqA2qaKGt"}}, &error),
+                 QStringList({"play-context", "album", "1TkbyIkf6GSrO5e7gWS4AM", "2JiDi0qAXsPwhPqA2qaKGt"}));
+        QCOMPARE(Spotify::playArguments({{"kind", "liked"}, {"shuffle", true}}, &error),
+                 QStringList({"play-liked", "shuffle"}));
+        // Nothing that isn't an id gets near the script.
+        QVERIFY(Spotify::playArguments({{"kind", "track"}, {"id", "spotify:track:x"}}, &error).isEmpty());
+        QVERIFY(Spotify::playArguments({{"kind", "track"}, {"id", "abc"}, {"then_ids", QJsonArray{"-x"}}}, &error).isEmpty());
+        QVERIFY(Spotify::playArguments({{"kind", "show"}, {"id", "abc"}}, &error).isEmpty());
+        QVERIFY(Spotify::playArguments({{"kind", "artist"}, {"id", "abc"}, {"start_track_id", "def"}}, &error).isEmpty());
+        QJsonArray many;
+        for (int i = 0; i < Spotify::MaxTracks; ++i)
+            many << QString("t%1").arg(i);
+        QVERIFY(Spotify::playArguments({{"kind", "track"}, {"id", "abc"}, {"then_ids", many}}, &error).isEmpty());
+
+        const QByteArray search = R"({"tracks":[{"id":"2JiDi0qAXsPwhPqA2qaKGt","name":"Bohemian  Rhapsody",
+            "artists":[{"id":"q","name":"Queen"}],"album":{"id":"1TkbyIkf6GSrO5e7gWS4AM","name":"A Night At The Opera"},
+            "duration":{"secs":354,"nanos":0}},{"id":"bad id","name":"Skipped"}],
+            "artists":[{"id":"1dfeR4HaWDbWqFHLkxsg1d","name":"Queen"}],
+            "playlists":[{"id":"p1","name":"Rock","owner":["Someone","x"]}]})";
+        const QJsonObject found = Spotify::searchResults(search);
+        QCOMPARE(found.value("tracks").toArray().size(), 1);
+        const QJsonObject track = found.value("tracks").toArray().first().toObject();
+        QCOMPARE(track.value("name").toString(), QString("Bohemian Rhapsody"));
+        QCOMPARE(track.value("artists").toString(), QString("Queen"));
+        QCOMPARE(track.value("album_id").toString(), QString("1TkbyIkf6GSrO5e7gWS4AM"));
+        QCOMPARE(track.value("seconds").toInt(), 354);
+        QCOMPARE(found.value("playlists").toArray().first().toObject().value("owner").toString(), QString("Someone"));
+        QVERIFY(found.value("albums").toArray().isEmpty());
+
+        QCOMPARE(Spotify::failureFor("no-active-device\n").value("error").toObject().value("code").toString(),
+                 QString("no-active-device"));
+        // Tests offer no Spotify tools.
+        QVERIFY(Spotify(false).tools().isEmpty());
+    }
+
     void capturesCanBeNamedAndRecognised()
     {
         QTemporaryDir dir;
@@ -1701,6 +2270,123 @@ private slots:
         QVERIFY(backend.confirmText().isEmpty());
     }
 
+    void aPlanIsApprovedOnceAndStepsRunInOrder()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.path(), false);
+        auto *port = new FakePort;
+        const QByteArray key = "Filetype: Flipper RFID key\nVersion: 1\nKey type: EM4100\nData: 1A 00 C0 FF EE\n";
+        port->replies["help"] = "help info rfid storage";
+        port->replies["storage read /ext/lfrfid/Door.rfid"] = "Size: " + QString::number(key.size()) + "\r\n" + QString::fromUtf8(key);
+        port->replies["rfid emulate EM4100 1A00C0FFEE"] = "Emulating EM4100...\r\nPress Ctrl+C to abort";
+        port->streaming << "rfid emulate EM4100 1A00C0FFEE";
+        backend.flipper().attach(port);
+        QTRY_VERIFY(backend.flipper().connected());
+        QTRY_VERIFY(!backend.flipper().busy());
+        backend.flipper().setMirror(false);
+
+        // Offered alongside an acting tool.
+        QStringList names;
+        for (const auto &tool : backend.tools())
+            names << tool.toObject().value("name").toString();
+        QVERIFY(names.contains("emulate_saved") && names.contains("plan_steps"));
+
+        // Two calls in one round: the second waits its turn instead of
+        // failing because the first is still waiting for an answer.
+        const QJsonObject bad{{"path", "/ext/nfc/x.txt"}};
+        QJsonObject first, second;
+        backend.queueTool("emulate_saved", bad, [&first](const QJsonObject &r) { first = r; });
+        backend.queueTool("emulate_saved", bad, [&second](const QJsonObject &r) { second = r; });
+        QVERIFY(!backend.confirmText().isEmpty());
+        QVERIFY(first.isEmpty() && second.isEmpty());
+        backend.answerConfirm("no");
+        QCOMPARE(first.value("error").toObject().value("code").toString(), QString("denied"));
+        QVERIFY(second.isEmpty());
+        QVERIFY(!backend.confirmText().isEmpty()); // now the second asks
+        backend.answerConfirm("no");
+        QCOMPARE(second.value("error").toObject().value("code").toString(), QString("denied"));
+
+        // A plan of one step is no plan.
+        QJsonObject result;
+        backend.runTool("plan_steps", {{"steps", QJsonArray{"emulate the door tag"}}}, [&result](const QJsonObject &r) { result = r; });
+        QCOMPARE(result.value("error").toObject().value("code").toString(), QString("bad_args"));
+
+        // One yes for the list, and then the steps go straight through.
+        result = {};
+        backend.runTool("plan_steps", {{"steps", QJsonArray{"Read the door tag", "  emulate   it "}}},
+                        [&result](const QJsonObject &r) { result = r; });
+        QCOMPARE(backend.confirmText(), QString("Do these 2 steps?"));
+        QCOMPARE(backend.confirmDetail(), QString("1. Read the door tag\n2. emulate it"));
+        backend.answerConfirm("yes");
+        QVERIFY(result.value("ok").toBool() && backend.planApproved());
+        const int before = port->written.size();
+        result = {};
+        backend.runTool("emulate_saved", {{"path", "/ext/lfrfid/Door.rfid"}, {"seconds", 1}},
+                        [&result](const QJsonObject &r) { result = r; });
+        QVERIFY(backend.confirmText().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!result.isEmpty(), 8000);
+        QVERIFY(result.value("ok").toBool());
+        QVERIFY(port->written.mid(before).contains("rfid emulate EM4100 1A00C0FFEE"));
+
+        // It lasts one turn; "always" for plans skips the question from then on.
+        backend.cancel();
+        QVERIFY(!backend.planApproved());
+        result = {};
+        backend.runTool("emulate_saved", bad, [&result](const QJsonObject &r) { result = r; });
+        QVERIFY(!backend.confirmText().isEmpty());
+        backend.answerConfirm("no");
+        result = {};
+        backend.runTool("plan_steps", {{"steps", QJsonArray{"a", "b"}}}, [&result](const QJsonObject &r) { result = r; });
+        backend.answerConfirm("always");
+        QCOMPARE(backend.trusted(), QStringList({"plan"}));
+        backend.cancel();
+        result = {};
+        backend.runTool("plan_steps", {{"steps", QJsonArray{"c", "d"}}}, [&result](const QJsonObject &r) { result = r; });
+        QVERIFY(result.value("ok").toBool() && backend.confirmText().isEmpty() && backend.planApproved());
+
+        // A turn dropped mid-queue takes its waiting steps with it.
+        backend.cancel();
+        result = {};
+        QJsonObject left;
+        backend.queueTool("emulate_saved", bad, [&result](const QJsonObject &r) { result = r; });
+        backend.queueTool("plan_steps", {{"steps", QJsonArray{"e", "f"}}}, [&left](const QJsonObject &r) { left = r; });
+        backend.cancel();
+        QTest::qWait(50);
+        QVERIFY(left.isEmpty());
+    }
+
+    void terminalsOpenInFoldersTheUserHas()
+    {
+        QTemporaryDir home;
+        QDir(home.path()).mkpath("Work/wexxy/src");
+        QDir(home.path()).mkpath("Work/old/wexxy");
+        QDir(home.path()).mkpath(".cache/wexxy");
+        QDir(home.path()).mkpath("notes");
+        const QString root = QDir(home.path()).canonicalPath();
+        QCOMPARE(Desktop::resolveFolder("~/Work/wexxy", home.path()), root + "/Work/wexxy");
+        QCOMPARE(Desktop::resolveFolder("Work/wexxy/", home.path()), root + "/Work/wexxy");
+        QCOMPARE(Desktop::resolveFolder(root + "/notes", home.path()), root + "/notes");
+        QCOMPARE(Desktop::resolveFolder("", home.path()), root);
+        // Outside home, or not there: nothing, and the folders of that name.
+        QStringList closest;
+        QVERIFY(Desktop::resolveFolder("/etc", home.path(), &closest).isEmpty());
+        QVERIFY(Desktop::resolveFolder("~/../", home.path()).isEmpty());
+        QVERIFY(Desktop::resolveFolder("Wexxy", home.path(), &closest).isEmpty());
+        QCOMPARE(closest, QStringList({"~/Work/wexxy", "~/Work/old/wexxy"})); // shallowest first, no hidden ones
+        QVERIFY(Desktop::resolveFolder("Work/wexxy/src/main.cpp", home.path()).isEmpty());
+
+        QCOMPARE(Desktop::terminalArguments("/h/app", {}), QStringList({"--", "xdg-terminal-exec", "--dir=/h/app"}));
+        const QStringList withCommand = Desktop::terminalArguments("/h/app", "claude 'add a toggle'");
+        QCOMPARE(withCommand.mid(3, 2), QStringList({"bash", "-ic"}));
+        QVERIFY(withCommand.last().startsWith("claude 'add a toggle'\nexec "));
+
+        QCOMPARE(Desktop::confirmKind("open_terminal"), QString("terminal"));
+        QVERIFY(Desktop::confirmKind("wait").isEmpty());
+        const QJsonObject asked = Desktop::describe("open_terminal", {{"folder", "~/Work/app"}, {"command", "claude 'hi'"}});
+        QCOMPARE(asked.value("summary").toString(), QString("Open a terminal in ~/Work/app and run this?"));
+        QCOMPARE(asked.value("detail").toString(), QString("claude 'hi'"));
+    }
+
     void desktopActionsAreFencedIn()
     {
         QCOMPARE(Desktop::confirmKind("type_text"), QString("typing"));
@@ -1747,7 +2433,10 @@ private slots:
         for (const auto &tool : backend.tools())
             names << tool.toObject().value("name").toString();
         names.removeAll("run_command"); // offered only where bubblewrap is installed
-        QCOMPARE(names, QStringList({"capture_search", "capture_get", "capture_label", "remember", "forget"}));
+        names.removeAll("tray_app_write"); // offered only where the Sandbox tab's plugin is installed
+        names.removeAll("tray_apps");
+        QCOMPARE(names, QStringList({"capture_search", "capture_get", "capture_label", "capture_compare", "write_report",
+                                    "recent_events", "remember", "forget", "jot"}));
         QVERIFY(backend.statusLine().contains("not connected"));
         QCOMPARE(backend.command({{"cmd", "mood"}, {"text", "excited"}}).value("ok").toBool(), true);
         QCOMPARE(backend.mood(), QString("excited"));
@@ -1775,6 +2464,708 @@ private slots:
         // A loud room is still just the room, and one bump isn't speech.
         QCOMPARE(Voice::endpoint(levels({{3, 3}, {20, 1100}, {1, 2600}, {30, 1200}})), -1);
         QCOMPARE(Voice::endpoint(levels({{3, 3}, {10, 1100}, {12, 6000}, {18, 1200}})), 1);
+    }
+
+    void theSendCountdownOnlyRunsOnceTheyHaveGoneQuiet()
+    {
+        const auto levels = [](std::initializer_list<QPair<int, double>> runs) {
+            QList<double> list;
+            for (const auto &run : runs)
+                for (int i = 0; i < run.first; ++i)
+                    list << run.second;
+            return list;
+        };
+        QCOMPARE(Voice::sendingIn(levels({{20, 80}})), -1.0);                        // nobody has spoken
+        QCOMPARE(Voice::sendingIn(levels({{10, 80}, {15, 2000}})), -1.0);            // talking
+        QCOMPARE(Voice::sendingIn(levels({{10, 80}, {15, 2000}, {3, 80}})), -1.0);   // between words
+        QCOMPARE(Voice::sendingIn(levels({{10, 80}, {15, 2000}, {9, 80}})), 0.5);    // half the wait left
+        QCOMPARE(Voice::sendingIn(levels({{10, 80}, {15, 2000}, {18, 80}})), 0.0);
+        // A follow-up gives up sooner than a first question does.
+        QCOMPARE(Voice::endpoint(levels({{40, 80}})), 0);
+        QCOMPARE(Voice::endpoint(levels({{40, 80}}), 40), -1);
+
+        QCOMPARE(Voice::meterValue(50), 0.0);
+        QCOMPARE(Voice::meterValue(30000), 1.0);
+        QVERIFY(Voice::meterValue(1000) > 0.4 && Voice::meterValue(1000) < 0.7);
+    }
+
+    void hisOwnChirpsAreNotSomeoneSpeakingOverHim()
+    {
+        // Three seconds of chirping at full volume, as loud as a microphone
+        // could hear it: there is nothing in it under 350 Hz.
+        QByteArray chirps;
+        for (const QString mood : {"worried", "thinking", "happy"})
+            chirps += Chirp::render("Ooh, an EM4100! Super old-school 125 kHz tag.", mood, 1.0).pcm;
+        chirps = chirps.left(Chirp::SampleRate * 2 * 3);
+        const QList<double> quiet = Voice::lowBandLevels(chirps, Chirp::SampleRate);
+        QCOMPARE(quiet.size(), 30);
+        QVERIFY(!Voice::spokenOver(quiet));
+
+        // A voice over the same chirps: a 140 Hz hum with its harmonics, at
+        // a modest level, from the second second on.
+        QByteArray both = chirps;
+        for (int i = Chirp::SampleRate; i < Chirp::SampleRate * 3; ++i) {
+            const double t = double(i) / Chirp::SampleRate;
+            const double voice = 1200 * std::sin(2 * M_PI * 140 * t) + 800 * std::sin(2 * M_PI * 280 * t)
+                                 + 500 * std::sin(2 * M_PI * 420 * t);
+            const qint16 was = qFromLittleEndian<qint16>(both.constData() + i * 2);
+            qToLittleEndian<qint16>(qint16(qBound(-32000.0, was + voice, 32000.0)), both.data() + i * 2);
+        }
+        const QList<double> spoken = Voice::lowBandLevels(both, Chirp::SampleRate);
+        QVERIFY(!Voice::spokenOver(spoken.first(10)));
+        QVERIFY(Voice::spokenOver(spoken.first(14)));
+        // A bump on the desk is one tenth of a second, not three.
+        QVERIFY(!Voice::spokenOver({5, 5, 5, 40, 40, 40, 40, 40, 4000, 40}));
+    }
+
+    void theScreenShowsWhatTheMicrophoneHears()
+    {
+        QImage screen(Lcd::Width, Lcd::Height, QImage::Format_ARGB32_Premultiplied);
+        screen.fill(Qt::transparent);
+        Lcd::drawMeter(screen, {0.0, 1.0}, 0.5);
+        const auto inked = [&screen](int x, int y) { return qAlpha(screen.pixel(x, y)) == 255; };
+        // The newest level is the bar at the right edge, at full height; the
+        // silent one before it is a single row.
+        QVERIFY(inked(124, 0) && inked(126, 8) && !inked(127, 4));
+        QVERIFY(inked(120, 4) && !inked(120, 3) && !inked(120, 5));
+        QVERIFY(!inked(116, 4));
+        // Half the wait is half the line, and nothing strays below it.
+        QVERIFY(inked(63, 11) && inked(63, 12) && !inked(64, 11));
+        for (int x = 0; x < Lcd::Width; ++x)
+            QVERIFY(!inked(x, 9) && !inked(x, 13));
+    }
+
+    void signalCardsAreDrawnFromTheCapture()
+    {
+        // NEC: 9 ms and 4.5 ms of header, then address, its inverse,
+        // command, its inverse, low bit first, and a closing mark.
+        const QJsonObject nec = Scope::infraredFrame("NEC", 0x04, 0x08);
+        const QJsonArray pulses = nec.value("pulses").toArray();
+        QCOMPARE(pulses.size(), 2 + 64 + 1);
+        QCOMPARE(pulses[0].toArray(), QJsonArray({1, 9000.0}));
+        QCOMPARE(pulses[1].toArray(), QJsonArray({0, 4500.0}));
+        // Address 0x04 is 00100000 sent low bit first: the third space is long.
+        QCOMPARE(pulses[3].toArray()[1].toDouble(), 560.0);
+        QCOMPARE(pulses[7].toArray()[1].toDouble(), 1690.0);
+        const QJsonArray parts = nec.value("segments").toArray();
+        QCOMPARE(parts.size(), 6);
+        QCOMPARE(parts[2].toObject().value("label").toString(), QString("address inverted"));
+        QVERIFY(parts[2].toObject().value("marked").toBool() && !parts[1].toObject().value("marked").toBool());
+        // Every NEC frame is the same length: a byte and its inverse always
+        // hold eight ones between them.
+        QCOMPARE(nec.value("total").toDouble(), Scope::infraredFrame("nec", 0xFF, 0x00).value("total").toDouble());
+        QCOMPARE(nec.value("total").toDouble(), 9000 + 4500 + 32 * 560 + 16 * 560 + 16 * 1690 + 560.0);
+        QCOMPARE(Scope::infraredFrame("SIRC", 0x01, 0x15).value("pulses").toArray().size(), 2 + 24);
+        QVERIFY(Scope::infraredFrame("RC6", 1, 2).isEmpty());
+
+        // EM4100: 64 bits of two halves each, and a 1 followed by a 1 never
+        // joins into a longer pulse, because every bit flips in its middle.
+        const QJsonObject tag = Scope::em4100Frame(QByteArray::fromHex("1A00C0FFEE"));
+        QCOMPARE(tag.value("total").toDouble(), 64 * 512.0);
+        QCOMPARE(tag.value("shortest").toDouble(), 256.0);
+        for (const auto &pulse : tag.value("pulses").toArray())
+            QVERIFY(pulse.toArray()[1].toDouble() <= 512.0);
+        QCOMPARE(tag.value("segments").toArray().size(), 1 + 20 + 2);
+        QCOMPARE(tag.value("segments").toArray()[1].toObject().value("label").toString(), QString("1"));
+        QVERIFY(Scope::em4100Frame(QByteArray::fromHex("1A00")).isEmpty());
+
+        // Through the library: the card is drawn from the capture, a capture
+        // with nothing to draw says so, and a signal card needs a capture.
+        QTemporaryDir dir;
+        Backend backend(dir.path(), false);
+        const int rfid = backend.captures().add(Analysis::lfrfid("EM4100", QByteArray::fromHex("1A00C0FFEE")));
+        const int other = backend.captures().add(Analysis::lfrfid("H10301", QByteArray::fromHex("0A1B2C")));
+        const int radio = backend.captures().add(QJsonObject{
+            {"kind", "subghz"},
+            {"bands", QJsonArray{QJsonObject{{"frequency_mhz", 315.0}, {"packets", 0}},
+                                 QJsonObject{{"frequency_mhz", 433.92}, {"packets", 4}}}}});
+        const QVariantList cards = backend.resolveCards({
+            QJsonObject{{"type", "signal"}, {"title", "Wave"}, {"capture_id", rfid}},
+            QJsonObject{{"type", "signal"}, {"title", "Wave"}, {"capture_id", other}},
+            QJsonObject{{"type", "signal"}, {"title", "Bands"}, {"capture_id", radio}}});
+        QCOMPARE(cards[0].toMap().value("type").toString(), QString("signal"));
+        QCOMPARE(cards[0].toMap().value("trace").toMap().value("kind").toString(), QString("pulses"));
+        QVERIFY(cards[0].toMap().value("text").toString().contains("Manchester"));
+        QCOMPARE(cards[1].toMap().value("type").toString(), QString("alert"));
+        const QVariantList bars = cards[2].toMap().value("trace").toMap().value("bars").toList();
+        QCOMPARE(bars.size(), 2);
+        QCOMPARE(bars[1].toMap().value("label").toString(), QString("433.92 MHz"));
+        QCOMPARE(bars[1].toMap().value("value").toDouble(), 1.0);
+        QCOMPARE(bars[0].toMap().value("value").toDouble(), 0.0);
+
+        QJsonObject found;
+        backend.runTool("capture_get", {{"capture_id", rfid}}, [&found](const QJsonObject &result) { found = result; });
+        QVERIFY(found.value("data").toObject().value("signal_card").toBool());
+        QString error;
+        QVERIFY(!Brain::validateRespond({{"mood", "happy"}, {"line", "hi"},
+                                         {"cards", QJsonArray{QJsonObject{{"type", "signal"}, {"title", "Wave"}}}}}, &error));
+        QVERIFY(error.contains("capture_id"));
+    }
+
+    void heReactsWhenTheFlipperComesAndGoes()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.path(), false);
+        auto *port = new FakePort;
+        port->replies["help"] = "Commands:\r\nhelp\r\ninfo\r\nrfid";
+        // Before he is settled in, a Flipper that was already there isn't news.
+        backend.flipper().attach(port);
+        QTRY_VERIFY(backend.flipperConnected());
+        QCOMPARE(backend.line(), QString());
+        backend.flipper().detach();
+        QCOMPARE(backend.line(), QString());
+
+        backend.setReactions(true);
+        port = new FakePort;
+        port->replies["help"] = "Commands:\r\nhelp\r\ninfo\r\nrfid";
+        port->replies["info power"] = "charge_level : 12";
+        QStringList said;
+        connect(&backend, &Backend::lineChanged, this, [&] { said << backend.mood() + ": " + backend.line(); });
+        backend.flipper().attach(port);
+        // The hello, then the battery once it has been read. With the window
+        // out of sight he doesn't chirp; the line is just there.
+        QTRY_COMPARE(said.size(), 2);
+        QCOMPARE(said[0], QString("idle: Ooh, my Flipper is here!"));
+        QCOMPARE(said[1], QString("excited: My Flipper is down to 12%. Feed it!"));
+        QCOMPARE(backend.mood(), QString("worried"));
+        QCOMPARE(backend.revealed(), int(backend.line().size()));
+        backend.flipper().detach();
+        QCOMPARE(backend.line(), QString("Hey, where did my Flipper go?"));
+        QCOMPARE(backend.mood(), QString("worried"));
+    }
+
+    static void appendEvent(const QString &path, const QByteArray &bytes)
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::Append));
+        file.write(bytes);
+    }
+
+    static QByteArray eventLine(const QString &id, const QString &kind, const QString &level,
+                                const QString &text, const QJsonObject &extra = {})
+    {
+        QJsonObject event{{"id", id}, {"t", double(QDateTime::currentMSecsSinceEpoch())}, {"source", "snappy.test"},
+                          {"kind", kind}, {"level", level}, {"text", text}};
+        for (auto it = extra.begin(); it != extra.end(); ++it)
+            event[it.key()] = it.value();
+        return QJsonDocument(event).toJson(QJsonDocument::Compact) + "\n";
+    }
+
+    void theEventBusFollowsItsFile()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/events.jsonl";
+        appendEvent(path, eventLine("old", "focus.started", "info", "before we started"));
+        EventBus bus;
+        QList<QJsonObject> got;
+        connect(&bus, &EventBus::received, this, [&](const QJsonObject &event) { got << event; });
+        bus.start(path);
+        // What was there already is kept, not announced.
+        QCOMPARE(bus.recent(10).size(), 1);
+        QVERIFY(got.isEmpty());
+
+        appendEvent(path, eventLine("a", "run.failed", "alert", "make failed", {{"say", "Uh oh."}}));
+        appendEvent(path, "not json\n{\"id\":\"x\",\"t\":1,\"source\":\"BAD\",\"kind\":\"k\"}\n");
+        // Half a line waits for the rest of it.
+        const QByteArray half = eventLine("b", "run.passed", "loud", "make passed");
+        appendEvent(path, half.left(20));
+        bus.readNew();
+        QCOMPARE(got.size(), 1);
+        QCOMPARE(got[0].value("kind").toString(), QString("run.failed"));
+        QCOMPARE(got[0].value("say").toString(), QString("Uh oh."));
+        appendEvent(path, half.mid(20));
+        bus.readNew();
+        QCOMPARE(got.size(), 2);
+        // An unknown level is taken as info.
+        QCOMPARE(got[1].value("level").toString(), QString("info"));
+
+        // His own posts land in the file and in recent(), but aren't news to him.
+        QString error;
+        QVERIFY2(bus.post("capture.saved", "Read em4100", "info", {{"capture_id", 3}}, &error), qPrintable(error));
+        bus.readNew();
+        QCOMPARE(got.size(), 2);
+        QCOMPARE(bus.recent(1).at(0).toObject().value("source").toString(), QString("wexxy"));
+        QVERIFY(!bus.post("Bad Kind", "x"));
+
+        QCOMPARE(bus.recent(10, "run").size(), 2);
+        QCOMPARE(bus.recent(10, "ru").size(), 0);
+        QCOMPARE(bus.recent(1, "run").at(0).toObject().value("kind").toString(), QString("run.passed"));
+
+        // Trimmed by someone else (a new file in its place): only what is
+        // new in it is announced.
+        QFile old(path);
+        QVERIFY(old.open(QIODevice::ReadOnly));
+        const QByteArray kept = old.readAll().split('\n').mid(2).join('\n');
+        old.close();
+        QFile replacement(path + ".tmp");
+        QVERIFY(replacement.open(QIODevice::WriteOnly));
+        replacement.write(kept + eventLine("c", "focus.ended", "notice", "done"));
+        replacement.close();
+        QVERIFY(QFile::remove(path));
+        QVERIFY(QFile::rename(path + ".tmp", path));
+        bus.readNew();
+        QCOMPARE(got.size(), 3);
+        QCOMPARE(got[2].value("id").toString(), QString("c"));
+    }
+
+    void theEventBusTrimsItself()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/events.jsonl";
+        EventBus bus;
+        bus.start(path);
+        const QByteArray filler = eventLine("f", "filler", "info", QString(250, 'x'));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        for (qint64 written = 0; written <= EventBus::MaxBytes; written += filler.size())
+            file.write(filler);
+        file.close();
+        QVERIFY(bus.post("last.one", "the newest"));
+        QVERIFY(QFileInfo(path).size() < EventBus::MaxBytes);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QList<QByteArray> lines = file.readAll().trimmed().split('\n');
+        QCOMPARE(lines.size(), EventBus::KeepLines);
+        QVERIFY(lines.last().contains("last.one"));
+    }
+
+    void heSpeaksUpForEventsOnTheBus()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.path(), false);
+        backend.setReactions(true);
+        const QString path = backend.events().path();
+        QCOMPARE(path, dir.path() + "/events.jsonl");
+
+        appendEvent(path, eventLine("1", "build.done", "info", "quietly logged"));
+        backend.events().readNew();
+        QCOMPARE(backend.line(), QString());
+
+        appendEvent(path, eventLine("2", "focus.started", "notice", "Focus: 45 minutes"));
+        backend.events().readNew();
+        QCOMPARE(backend.line(), QString("Focus: 45 minutes"));
+        QCOMPARE(backend.mood(), QString("happy"));
+        QCOMPARE(backend.revealed(), int(backend.line().size()));
+
+        appendEvent(path, eventLine("3", "run.failed", "alert", "make failed with exit 2",
+                                    {{"say", "Uh oh, make failed."}, {"mood", "worried"}}));
+        backend.events().readNew();
+        QCOMPARE(backend.line(), QString("Uh oh, make failed."));
+        QCOMPARE(backend.mood(), QString("worried"));
+        // An alert is said out loud with the window out of sight too.
+        QCOMPARE(backend.revealed(), 0);
+        // A mood he doesn't have falls back to one he does.
+        appendEvent(path, eventLine("4", "ci.failed", "alert", "CI is red", {{"mood", "furious"}}));
+        backend.events().readNew();
+        // If the last line is still being chirped, this one follows it.
+        QTRY_COMPARE_WITH_TIMEOUT(backend.line(), QString("CI is red"), 15000);
+        QCOMPARE(backend.mood(), QString("worried"));
+
+        QStringList names;
+        for (const auto &tool : backend.tools())
+            names << tool.toObject().value("name").toString();
+        QVERIFY(names.contains("recent_events"));
+        QJsonObject result;
+        backend.runTool("recent_events", {{"kind", "run"}}, [&](const QJsonObject &r) { result = r; });
+        const QJsonArray events = result.value("data").toObject().value("events").toArray();
+        QCOMPARE(events.size(), 1);
+        QCOMPARE(events[0].toObject().value("text").toString(), QString("make failed with exit 2"));
+        QVERIFY(!events[0].toObject().contains("say"));
+        QVERIFY(events[0].toObject().contains("time"));
+
+        // The Flipper arriving goes on the bus for other plugins.
+        auto *port = new FakePort;
+        port->replies["help"] = "Commands:\r\nhelp\r\ninfo\r\nrfid";
+        backend.flipper().attach(port);
+        QTRY_COMPARE(backend.events().recent(1, "flipper").size(), 1);
+        QCOMPARE(backend.events().recent(1, "flipper").at(0).toObject().value("kind").toString(),
+                 QString("flipper.connected"));
+
+        // Off: nothing said, no tool, nothing posted.
+        QCOMPARE(backend.command({{"cmd", "events"}, {"text", "off"}}).value("events").toBool(), false);
+        appendEvent(path, eventLine("5", "run.failed", "alert", "ignored"));
+        backend.events().readNew();
+        QVERIFY(backend.line() != QString("ignored"));
+        names.clear();
+        for (const auto &tool : backend.tools())
+            names << tool.toObject().value("name").toString();
+        QVERIFY(!names.contains("recent_events"));
+        const int before = backend.events().recent(50).size();
+        backend.flipper().detach();
+        QCOMPARE(backend.events().recent(50).size(), before);
+    }
+
+    void conversationIsASwitch()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.path(), false);
+        QSignalSpy changes(&backend, &Backend::conversationChanged);
+        QVERIFY(backend.conversation());
+        QVERIFY(backend.command({{"cmd", "conversation"}, {"text", "off"}}).value("ok").toBool());
+        QVERIFY(!backend.conversation());
+        QCOMPARE(backend.state().value("conversation").toBool(), false);
+        QVERIFY(!backend.command({{"cmd", "conversation"}, {"text", "maybe"}}).value("ok").toBool());
+        backend.toggleConversation();
+        QCOMPARE(changes.size(), 2);
+        // Nothing is being recorded, so there is nothing to draw or count down.
+        QCOMPARE(backend.state().value("levels").toArray().size(), 0);
+        QCOMPARE(backend.state().value("send_in").toDouble(), -1.0);
+        QCOMPARE(backend.state().value("hands_free").toBool(), false);
+    }
+
+    void theProjectFolderIsFencedIn()
+    {
+        QTemporaryDir dir, outside;
+        write(dir.path() + "/main.py", "import os\n\ndef greet(name):\n    return 'hi ' + name\n\nprint(greet('you'))\n");
+        QDir(dir.path()).mkpath("src/deep");
+        write(dir.path() + "/src/deep/notes.txt", "greet is defined in main.py\n");
+        write(dir.path() + "/.env", "API_KEY=do-not-read\n");
+        write(dir.path() + "/.env.example", "API_KEY=\n");
+        write(outside.path() + "/secret.txt", "not yours\n");
+        QVERIFY(QFile::link(outside.path() + "/secret.txt", dir.path() + "/way-out.txt"));
+
+        // Until the user names a folder there is nothing to see and no tools.
+        Project project(false);
+        QVERIFY(project.tools().isEmpty());
+        QJsonObject result;
+        const auto call = [&](const QString &name, const QJsonObject &input) {
+            result = {};
+            project.call(name, input, [&result](const QJsonObject &reply) { result = reply; });
+            return result.value("data").toObject();
+        };
+        call("project_read", {{"path", "main.py"}});
+        QCOMPARE(result.value("error").toObject().value("code").toString(), QString("not_supported"));
+
+        // A whole home folder is not a project; one folder in it is.
+        QString error;
+        QVERIFY(!project.setRoot(QDir::homePath(), &error));
+        QVERIFY(!project.setRoot(dir.path() + "/nowhere", &error));
+        QVERIFY(project.setRoot(dir.path(), &error));
+
+        QVERIFY(Project::pathAllowed("src/main.cpp") && Project::pathAllowed(".env.example"));
+        for (const QString bad : {"../x", "/etc/passwd", ".git/config", "a/.git/hooks/x", ".env", "conf/.env.local",
+                                  "keys/server.pem", "id_rsa", "id_ed25519.pub", ""})
+            QVERIFY2(!Project::pathAllowed(bad), qPrintable(bad));
+        QVERIFY(project.resolve("way-out.txt", &error).isEmpty());
+        QVERIFY(error.contains("outside"));
+        QCOMPARE(project.resolve("src/new/file.txt", &error), dir.path() + "/src/new/file.txt");
+
+        // Listing, reading and searching stay inside, and skip the secrets.
+        QStringList files;
+        for (const auto &file : call("project_files", {}).value("files").toArray())
+            files << file.toString();
+        QVERIFY(files.contains("main.py") && files.contains("src/deep/notes.txt") && files.contains(".env.example"));
+        QVERIFY(!files.contains(".env"));
+        QCOMPARE(call("project_read", {{"path", "main.py"}, {"from_line", 3}, {"lines", 2}}).value("text").toString(),
+                 QString("3\tdef greet(name):\n4\t    return 'hi ' + name\n"));
+        QVERIFY(result.value("data").toObject().value("more").toBool());
+        call("project_read", {{"path", ".env"}});
+        QVERIFY(!result.value("ok").toBool());
+        call("project_read", {{"path", "way-out.txt"}});
+        QVERIFY(!result.value("ok").toBool());
+        const QJsonArray matches = call("project_search", {{"pattern", "greet|API_KEY"}}).value("matches").toArray();
+        QStringList found;
+        for (const auto &match : matches)
+            found << match.toObject().value("path").toString();
+        QVERIFY(found.contains("main.py") && found.contains("src/deep/notes.txt"));
+        QVERIFY(!found.contains(".env"));
+
+        // Only the exact commands the user listed run, in the project, and
+        // without Wexxy's own environment.
+        call("project_run", {{"command", "echo hi"}});
+        QCOMPARE(result.value("error").toObject().value("code").toString(), QString("not_allowed"));
+        qputenv("ANTHROPIC_API_KEY", "secret-for-the-test");
+        const QString command = "pwd; echo \"[$ANTHROPIC_API_KEY]\"; exit 3";
+        QVERIFY(project.allowCommand(command, &error));
+        result = {};
+        project.call("project_run", {{"command", command}}, [&result](const QJsonObject &reply) { result = reply; });
+        QTRY_VERIFY(!result.isEmpty());
+        qunsetenv("ANTHROPIC_API_KEY");
+        QCOMPARE(result.value("output").toString(), QFileInfo(dir.path()).canonicalFilePath() + "\n[]\n");
+        QCOMPARE(result.value("exit_code").toInt(), 3);
+        call("project_run", {{"command", command + "; rm -rf x"}});
+        QVERIFY(!result.value("ok").toBool());
+        // A new folder starts with no commands.
+        QVERIFY(project.setRoot(outside.path(), &error));
+        QVERIFY(project.commands().isEmpty());
+    }
+
+    void editsAreDiffedAndAskedAbout()
+    {
+        const QVariantList rows = Project::diff("a\nb\nc\nd\ne\nf\ng\n", "a\nb\nc\nD\ne\nf\ng\nh\n", 1);
+        QStringList lines;
+        for (const auto &row : rows)
+            lines << row.toStringList().join("|");
+        QCOMPARE(lines, QStringList({" |c|3", "-|d|4", "+|D|4", " |e|5", "…||", " |g|7", "+|h|8"}));
+        QVERIFY(Project::diff("same\n", "same\n").isEmpty());
+        QCOMPARE(Project::diff("", "new\nfile", 2).size(), 2);
+
+        QTemporaryDir dir, data;
+        write(dir.path() + "/main.py", "def greet(name):\n    return 'hi ' + name\n");
+        Backend backend(data.path(), false);
+        QVERIFY(backend.command({{"cmd", "project"}, {"text", dir.path()}}).value("ok").toBool());
+        QVERIFY(backend.projectLine().contains(dir.path()));
+        const QJsonObject edit{{"path", "main.py"}, {"old_text", "'hi '"}, {"new_text", "'hello '"}};
+
+        // Text that isn't there, or is there twice, is refused before anyone is asked.
+        QJsonObject result;
+        const auto run = [&](const QJsonObject &input) {
+            result = {};
+            backend.runTool("project_edit", input, [&result](const QJsonObject &reply) { result = reply; });
+        };
+        run({{"path", "main.py"}, {"old_text", "nope"}, {"new_text", "x"}});
+        QVERIFY(result.value("error").toObject().value("message").toString().contains("isn't in the file"));
+        run({{"path", "main.py"}, {"old_text", "e"}, {"new_text", "x"}});
+        QVERIFY(result.value("error").toObject().value("message").toString().contains("times"));
+        run({{"path", ".env"}, {"old_text", ""}, {"new_text", "X=1"}});
+        QVERIFY(!result.value("ok").toBool() && backend.confirmText().isEmpty());
+
+        // Asked with the diff, and refused: the file is as it was.
+        run(edit);
+        QVERIFY(result.isEmpty());
+        QCOMPARE(backend.confirmText(), QString("Change main.py?"));
+        QCOMPARE(backend.confirmDiff().size(), 3);
+        QCOMPARE(backend.confirmDiff()[1].toStringList(), QStringList({"-", "    return 'hi ' + name", "2"}));
+        backend.answerConfirm("no");
+        QCOMPARE(result.value("error").toObject().value("code").toString(), QString("denied"));
+        QVERIFY(backend.confirmDiff().isEmpty());
+
+        // "Always" is only a yes here: the next change is asked about too.
+        run(edit);
+        backend.answerConfirm("always");
+        QVERIFY(result.value("ok").toBool());
+        QFile file(dir.path() + "/main.py");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), QByteArray("def greet(name):\n    return 'hello ' + name\n"));
+        QVERIFY(backend.trusted().isEmpty());
+        run({{"path", "docs/new.md"}, {"old_text", ""}, {"new_text", "# New\n"}});
+        QCOMPARE(backend.confirmText(), QString("Create docs/new.md?"));
+        // One question at a time.
+        const QJsonObject second{{"path", "main.py"}, {"old_text", "'hello '"}, {"new_text", "'hey '"}};
+        run(second);
+        QCOMPARE(result.value("error").toObject().value("code").toString(), QString("busy"));
+        backend.answerConfirm("yes");
+        QVERIFY(QFile::exists(dir.path() + "/docs/new.md"));
+        // A file that changes while the question is open isn't overwritten.
+        run(second);
+        write(dir.path() + "/main.py", "someone else was here\n");
+        backend.answerConfirm("yes");
+        QVERIFY(result.value("error").toObject().value("message").toString().contains("changed while"));
+        QFile changed(dir.path() + "/main.py");
+        QVERIFY(changed.open(QIODevice::ReadOnly));
+        QCOMPARE(changed.readAll(), QByteArray("someone else was here\n"));
+
+        // What he changed is shown with the reply, whatever he says about it.
+        backend.show({{"mood", "proud"}, {"line", "Done."}});
+        QCOMPARE(backend.cards().size(), 3);
+        QCOMPARE(backend.cards()[0].toMap().value("type").toString(), QString("diff"));
+        QCOMPARE(backend.cards()[0].toMap().value("title").toString(), QString("main.py"));
+        QCOMPARE(backend.cards()[1].toMap().value("title").toString(), QString("docs/new.md"));
+        QCOMPARE(backend.cards()[2].toMap().value("title").toString(), QString("Commands he ran"));
+    }
+
+    void terminalsAreFoundAndLookedInto()
+    {
+        const auto client = [](const QString &address, const QString &app, int history) {
+            return QJsonObject{{"address", address}, {"class", app}, {"focusHistoryID", history}, {"mapped", true}, {"pid", 100}};
+        };
+        const QJsonArray clients{client("0xa1", "wexxy", 0), client("0xb2", "foot", 2), client("0xc3", "Alacritty", 1),
+                                 client("0xd4", "chromium", 3)};
+        // With no window named it is the terminal used last, not whatever has focus.
+        QCOMPARE(Terminal::pick(clients, {}).value("address").toString(), QString("0xc3"));
+        QCOMPARE(Terminal::pick(clients, "0xb2").value("address").toString(), QString("0xb2"));
+        QVERIFY(Terminal::pick(clients, "0xff").isEmpty());
+        QVERIFY(Terminal::pick({client("0xd4", "chromium", 0)}, {}).isEmpty());
+
+        // A terminal (100) with a shell (200) running make (300) in a project.
+        QTemporaryDir proc;
+        const auto process = [&proc](int pid, const QString &name, int parent, int tty, int foreground,
+                                     const QByteArray &commandLine, const QString &cwd) {
+            QDir().mkpath(QString("%1/%2").arg(proc.path()).arg(pid));
+            write(QString("%1/%2/stat").arg(proc.path()).arg(pid),
+                  QString("%1 (%2) S %3 %1 %1 %4 %5 4194304 0 0").arg(pid).arg(name).arg(parent).arg(tty).arg(foreground).toUtf8());
+            write(QString("%1/%2/cmdline").arg(proc.path()).arg(pid), commandLine);
+            QFile::link(cwd, QString("%1/%2/cwd").arg(proc.path()).arg(pid));
+        };
+        process(100, "foot", 1, 0, -1, QByteArray("foot\0", 5), "/home/me");
+        process(200, "bash", 100, 34816, 300, QByteArray("bash\0", 5), "/home/me/code");
+        process(300, "make (odd) name", 200, 34816, 300, QByteArray("make\0-j8\0test\0", 14), "/home/me/code/app");
+        const QJsonObject running = Terminal::inspect(100, proc.path());
+        QCOMPARE(running.value("command").toString(), QString("make -j8 test"));
+        QCOMPARE(running.value("cwd").toString(), QString("/home/me/code/app"));
+        QCOMPARE(running.value("at_prompt").toBool(), false);
+        QCOMPARE(running.value("tmux").toBool(), false);
+        // Two shells under one process (a terminal server): no telling which is meant.
+        process(201, "bash", 100, 34817, 201, QByteArray("bash\0", 5), "/home/me");
+        QVERIFY(Terminal::inspect(100, proc.path()).isEmpty());
+    }
+
+    void capturesAreAssessedAndCompared()
+    {
+        const QJsonObject tag = Analysis::lfrfid("EM4100", QByteArray::fromHex("1A00C0FFEE"));
+        QCOMPARE(Analysis::assess(tag).value("level").toString(), QString("high"));
+        QCOMPARE(Analysis::assess(tag).value("security").toString(), QString("none"));
+        const auto card = [](const QString &protocol) {
+            return Analysis::assess({{"kind", "nfc"}, {"protocol", protocol}}).value("level").toString();
+        };
+        QCOMPARE(card("Mifare Classic"), QString("high"));
+        QCOMPARE(card("NTAG215"), QString("high"));
+        QCOMPARE(card("Mifare DESFire"), QString("low"));
+        QCOMPARE(card("ISO14443-4A"), QString("unknown"));
+        const auto radio = [](const QString &heard) {
+            return Analysis::assess({{"kind", "subghz"}, {"bands", QJsonArray{QJsonObject{{"heard", heard}}}}});
+        };
+        QCOMPARE(radio("Princeton 24bit\r\nKey:0x00A1B2C3").value("level").toString(), QString("high"));
+        QCOMPARE(radio("KeeLoq 64bit\r\nKey:0x1122334455667788").value("level").toString(), QString("low"));
+        QCOMPARE(radio("CAME Atomo 62bit").value("level").toString(), QString("low"));
+        QCOMPARE(radio("CAME 12bit").value("level").toString(), QString("high"));
+        QVERIFY(radio("Oregon2 weather station").isEmpty());
+        QVERIFY(Analysis::assess({{"kind", "file"}}).isEmpty());
+
+        // One bit apart.
+        const QJsonObject other = Analysis::lfrfid("EM4100", QByteArray::fromHex("1A00C0FFEF"));
+        const QJsonObject compared = Analysis::compare(tag, other);
+        QCOMPARE(compared.value("bits_total").toInt(), 40);
+        QCOMPARE(compared.value("bits_differing").toInt(), 1);
+        QCOMPARE(compared.value("identical").toBool(), false);
+        QCOMPARE(Analysis::compare(tag, tag).value("identical").toBool(), true);
+        QCOMPARE(Analysis::compare(tag, tag).value("bits_differing").toInt(), 0);
+        // Two presses of a rolling remote carry different keys.
+        const QJsonObject press = Analysis::compare(
+            {{"kind", "subghz"}, {"bands", QJsonArray{QJsonObject{{"frequency_mhz", 433.92}, {"packets", 1}, {"heard", "KeeLoq 64bit\r\nKey:0x1122334455667788"}}}}},
+            {{"kind", "subghz"}, {"bands", QJsonArray{QJsonObject{{"frequency_mhz", 433.92}, {"packets", 1}, {"heard", "KeeLoq 64bit\r\nKey:0x99AA334455667788"}}}}});
+        QCOMPARE(press.value("rows").toArray().last().toArray()[0].toString(), QString("keys at 433.92 MHz"));
+        QCOMPARE(press.value("differs").toArray().last().toBool(), true);
+
+        QTemporaryDir dir;
+        Backend backend(dir.path(), false);
+        const int one = backend.captures().add(tag), two = backend.captures().add(other);
+        const QVariantList cards = backend.resolveCards({
+            QJsonObject{{"type", "compare"}, {"title", "Same?"}, {"capture_id", one}, {"other_id", two}},
+            QJsonObject{{"type", "compare"}, {"title", "Same?"}, {"capture_id", one}}});
+        const QVariantList rows = cards[0].toMap().value("rows").toList();
+        const QVariantList marks = cards[0].toMap().value("marks").toList();
+        QCOMPARE(rows.size(), marks.size());
+        QCOMPARE(rows[0].toStringList(), QStringList({"", QString("Capture %1").arg(one), QString("Capture %1").arg(two)}));
+        QCOMPARE(rows.last().toStringList(), QStringList({"bits that differ", "1 of 40", ""}));
+        QVERIFY(marks.last().toBool() && !marks[1].toBool());
+        QCOMPARE(cards[1].toMap().value("type").toString(), QString("alert"));
+        QJsonObject result;
+        backend.runTool("capture_compare", {{"capture_id", one}, {"other_id", two}}, [&result](const QJsonObject &r) { result = r; });
+        QCOMPARE(result.value("data").toObject().value("bits_differing").toInt(), 1);
+    }
+
+    void rawInfraredKeepsItsTimings()
+    {
+        const QString output = "ir rx raw\r\nReceiving RAW INFRARED...\r\nRAW, 6 samples:\r\n9000 4500 560 560 560 1690 \r\n";
+        const QJsonObject facts = Analysis::parseIrReceive(output);
+        QCOMPARE(facts.value("protocol").toString(), QString("RAW"));
+        QCOMPARE(facts.value("samples").toArray().size(), 6);
+        // Half a line of timings isn't a signal yet.
+        QVERIFY(Analysis::parseIrReceive("RAW, 6 samples:\r\n9000 4500 56").isEmpty());
+
+        // The card is drawn from what was recorded: a mark first, by turns.
+        const QJsonObject trace = Scope::trace(facts);
+        QVERIFY(trace.value("recorded").toBool());
+        QCOMPARE(trace.value("total").toDouble(), 16870.0);
+        QCOMPARE(trace.value("pulses").toArray()[0].toArray(), QJsonArray({1, 9000.0}));
+        QCOMPARE(trace.value("pulses").toArray()[5].toArray(), QJsonArray({0, 1690.0}));
+
+        // The same press twice lands within a few percent; a different one doesn't.
+        QJsonObject again = facts, different = facts;
+        again["samples"] = QJsonArray{9040, 4480, 570, 550, 565, 1700};
+        different["samples"] = QJsonArray{9040, 4480, 570, 1690, 565, 560};
+        QCOMPARE(Analysis::compare(facts, again).value("same_timing").toBool(), true);
+        QCOMPARE(Analysis::compare(facts, again).value("identical").toBool(), true);
+        QCOMPARE(Analysis::compare(facts, different).value("same_timing").toBool(), false);
+
+        // Asked for raw, the Flipper is asked for raw.
+        Flipper flipper(false);
+        auto *port = new FakePort;
+        port->replies["help"] = "help info rfid ir";
+        port->replies["ir rx raw"] = "Receiving RAW INFRARED...\r\nRAW, 6 samples:\r\n9000 4500 560 560 560 1690 \r\n";
+        port->streaming << "ir rx raw";
+        flipper.attach(port);
+        QTRY_VERIFY(flipper.connected());
+        QTRY_VERIFY(!flipper.busy());
+        QJsonObject result;
+        flipper.call("ir_receive", {{"raw", true}}, [&result](const QJsonObject &reply) { result = reply; });
+        QTRY_VERIFY(!result.isEmpty());
+        QCOMPARE(result.value("data").toObject().value("samples").toArray().size(), 6);
+    }
+
+    void reportsTakeTheirEvidenceFromTheLibrary()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.path(), false);
+        const int id = backend.captures().add(Analysis::lfrfid("EM4100", QByteArray::fromHex("1A00C0FFEE")));
+        QJsonObject result;
+        backend.runTool("write_report", {
+            {"title", "Front door | review"},
+            {"summary", "One fob was read."},
+            {"findings", QJsonArray{
+                QJsonObject{{"title", "Fob can be copied"}, {"severity", "high"}, {"capture_id", id},
+                            {"detail", "The fob answers any reader."}, {"recommendation", "Replace the readers."}},
+                QJsonObject{{"title", "Missing"}, {"severity", "urgent"}, {"capture_id", 999}, {"detail", "Nothing."}}}}},
+            [&result](const QJsonObject &reply) { result = reply; });
+        QVERIFY(result.value("ok").toBool());
+        const QString path = result.value("data").toObject().value("path").toString();
+        QVERIFY(path.startsWith(dir.path() + "/reports/") && path.endsWith("-front-door-review.md"));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QString text = QString::fromUtf8(file.readAll());
+        QVERIFY(text.startsWith("# Front door | review\n"));
+        QVERIFY(text.contains("### 1. Fob can be copied (high)"));
+        // The evidence line and the note on the technology are the library's and the app's.
+        QVERIFY(text.contains(QString("**Evidence:** capture %1").arg(id)));
+        QVERIFY(text.contains("EM4100 tag, card ID 12648430"));
+        QVERIFY(text.contains("**About this technology:** 125 kHz proximity tags"));
+        QVERIFY(text.contains("### 2. Missing (info)"));
+        QVERIFY(text.contains("capture 999 is not in the library"));
+        QVERIFY(text.contains(QString("| %1 | ").arg(id)));
+        backend.runTool("write_report", {{"title", ""}, {"summary", "x"}}, [&result](const QJsonObject &reply) { result = reply; });
+        QVERIFY(!result.value("ok").toBool());
+    }
+
+    void watchingAnnouncesEachTagOnce()
+    {
+        QTemporaryDir dir;
+        Backend backend(dir.path(), false);
+        // No Flipper, nothing to watch with.
+        QVERIFY(!backend.command({{"cmd", "watch"}, {"text", "on"}}).value("ok").toBool());
+
+        auto *port = new FakePort;
+        port->replies["help"] = "help info rfid";
+        port->replies["rfid read"] = "Reading RFID...\r\nPress Ctrl+C to abort\r\nEM4100 1A00C0FFEE\r\n";
+        port->streaming << "rfid read";
+        backend.flipper().attach(port);
+        QTRY_VERIFY(backend.flipper().connected());
+        QTRY_VERIFY(!backend.flipper().busy());
+        backend.flipper().setMirror(false);
+
+        QVERIFY(backend.command({{"cmd", "watch"}, {"text", "on"}}).value("ok").toBool());
+        QVERIFY(backend.watching() && backend.state().value("watching").toBool());
+        QTRY_COMPARE(backend.line(), QString("Ooh, a new one! EM4100 tag, card ID 12648430"));
+        QCOMPARE(backend.cards().size(), 3);
+        QCOMPARE(backend.cards()[0].toMap().value("rows").toList()[1].toStringList()[1], QString("none"));
+        QCOMPARE(backend.cards()[2].toMap().value("type").toString(), QString("signal"));
+        QCOMPARE(backend.captures().search("").size(), 1);
+
+        // It is read again while it lies there, and not announced or kept again.
+        QTRY_VERIFY_WITH_TIMEOUT(port->written.count("rfid read") >= 2, 8000);
+        QTRY_VERIFY(!backend.flipper().busy());
+        QCOMPARE(backend.captures().search("").size(), 1);
+
+        // Off stops the read that is waiting.
+        port->replies["rfid read"] = "Reading RFID...\r\nPress Ctrl+C to abort\r\n";
+        QTRY_VERIFY_WITH_TIMEOUT(port->written.count("rfid read") >= 3, 8000);
+        const int stops = port->written.count("^C");
+        backend.command({{"cmd", "watch"}, {"text", "off"}});
+        QVERIFY(!backend.watching());
+        QTRY_COMPARE(port->written.count("^C"), stops + 1);
+        QTRY_VERIFY(!backend.flipper().busy());
+        const int reads = port->written.count("rfid read");
+        QTest::qWait(900);
+        QCOMPARE(port->written.count("rfid read"), reads);
     }
 
     void wakePhrasesAreSpelledForTheRecognizer()

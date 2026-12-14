@@ -145,12 +145,54 @@ void Lcd::setBacklight(const QColor &backlight) {
     update();
 }
 
+void Lcd::setLevels(const QVariantList &levels) {
+    if (levels == m_levels)
+        return;
+    m_levels = levels;
+    emit levelsChanged();
+    update();
+}
+
+void Lcd::setCountdown(double countdown) {
+    if (countdown == m_countdown)
+        return;
+    m_countdown = countdown;
+    emit levelsChanged();
+    update();
+}
+
+void Lcd::drawMeter(QImage &screen, const QList<double> &levels, double countdown) {
+    const QRgb ink = qRgba(0, 0, 0, 255);
+    // Three pixels a bar and one between, the newest at the right edge; a
+    // silent bar is still one row tall, so the line of them reads as a
+    // microphone that is on.
+    const int shown = qMin(32, int(levels.size()));
+    for (int i = 0; i < shown; ++i) {
+        const double level = qBound(0.0, levels[levels.size() - shown + i], 1.0);
+        const int reach = qRound(level * 4), left = Width - (shown - i) * 4;
+        for (int y = 4 - reach; y <= 4 + reach; ++y)
+            for (int x = left; x < left + 3; ++x)
+                screen.setPixel(x, y, ink);
+    }
+    if (countdown >= 0)
+        for (int x = 0; x < qRound(qMin(1.0, countdown) * Width); ++x) {
+            screen.setPixel(x, 11, ink);
+            screen.setPixel(x, 12, ink);
+        }
+}
+
 void Lcd::paint(QPainter *painter) {
     painter->fillRect(QRectF(0, 0, width(), height()), m_backlight);
     if (m_image.isNull())
         return;
     // The frames are masks; ink them in the chosen colour.
     QImage inked = m_image;
+    if (!m_levels.isEmpty()) {
+        QList<double> levels;
+        for (const auto &level : m_levels)
+            levels << level.toDouble();
+        drawMeter(inked, levels, m_countdown);
+    }
     QPainter tint(&inked);
     tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
     tint.fillRect(inked.rect(), m_ink);

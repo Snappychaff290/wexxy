@@ -15,11 +15,23 @@ levels: basics, bytes, protocol.
   button), or type. Replies come from Claude (`claude-opus-5-5` unless
   `WEXXY_MODEL` says otherwise), always through one `respond` tool call: a
   mood, a short line, and up to four cards.
+- **Keeps the conversation going.** After a question you asked by voice,
+  the microphone opens again while he answers: talk over him and he stops
+  mid-chirp and listens, with your first words already in the clip. When he
+  has finished it stays open four seconds for a follow-up, and closes if you
+  say nothing. He tells your voice from his own chirps by listening only
+  below 350 Hz, where the chirps have nothing. A typed question never opens
+  the microphone. `C`, or `wexxy conversation on|off`, switches this off.
+- **Shows what he hears.** While a clip is recorded, the top of his screen
+  (and of the bar panel's) is a running meter of the microphone. Hands-free,
+  a line under it runs out over the 1.8 seconds of quiet he waits before
+  sending, so you can see a pause about to end the clip.
 - **Thinks locally, if you flip the switch.** `L`, the Brain button in the
   bar panel, or `wexxy local on|off` moves him from Claude to a model on your
   own Ollama server (its Anthropic-compatible `/v1/messages`), with the same
-  tools. Nothing goes to Claude then, no API key is needed, and there is no
-  web search. `wexxy local model NAME` and `wexxy local url URL` choose the
+  tools. Nothing goes to Claude then and no API key is needed. Web search
+  still works: Wexxy fetches the results himself (see "Looks things up").
+  `wexxy local model NAME` and `wexxy local url URL` choose the
   model and server (defaults: `gemma4:26b` at `http://localhost:11434`,
   or `WEXXY_LOCAL_MODEL` and `WEXXY_LOCAL_URL`). Switching starts the
   conversation over with a short recap. Local models stray from the reply
@@ -50,6 +62,68 @@ levels: basics, bytes, protocol.
   blue, and it flashes green when it caught one. Its screen says what is
   wanted ("Hold a card to my back") just before, and what came of it just
   after; the port can't draw and capture at once, so not during.
+- **Draws the signal.** A `signal` card is drawn from the capture itself:
+  an EM4100 tag's 64-bit frame as a Manchester-coded trace with the parity
+  bits picked out, an infrared press as its marks and spaces with each part
+  named, and a sub-GHz listen as packets per frequency. The infrared trace
+  is rebuilt from the decoded address and command at the protocol's standard
+  timing (NEC, NECext, Samsung32 and the SIRC family), and says so; it is
+  not the recorded timing.
+- **Speaks up on his own, a little.** He says so when the Flipper is plugged
+  in or goes away, and when its battery is at 15% or less, as long as he
+  isn't in the middle of something; aloud with the window open, silently in
+  the bar panel otherwise. A tag he has read before gets a word the moment
+  it is read ("That's your gym fob again!"), ahead of the full answer. These
+  lines are his own, made here; nothing is sent to a model for them, and he
+  still only reads a tag when asked.
+- **Helps with code, in one folder you give him.** `wexxy project PATH`
+  hands him a project; until then he can't see any of your files, and he
+  has no tool to set the folder himself. Inside it he can list, read and
+  search (`project_files`, `project_read`, `project_search`). Git's own
+  folder and files that usually hold secrets (`.env`, keys, `.npmrc`) are
+  never read or written, and a symlink that leads outside is refused. What
+  he reads is sent to the model with your question. `wexxy project off`
+  takes the folder away again.
+- **Changes a file only after you have seen the diff.** `project_edit`
+  replaces one exact piece of text, or creates a file. The window shows the
+  lines going out and coming in and waits for Enter or `N`; there is no
+  "always" for edits. If the file changed while you were deciding, nothing
+  is written. Every change made in a turn comes back as a diff card with
+  the answer.
+- **Runs your tests, and nothing else.** `wexxy project allow "bin/test"`
+  puts one exact command on the project's list (at most 12), and
+  `project_run` runs only those, in the project folder, without Wexxy's own
+  environment (so no API key). These run as you, outside the sandbox; that
+  is why only you can add to the list. The list empties when the project
+  changes.
+- **Knows what your terminal is doing.** `read_terminal` reports the folder
+  and the running command of the terminal you used last, read from `/proc`.
+  It gets the text on screen only when that terminal runs tmux; foot,
+  Alacritty and the like have no way to hand it over, so he falls back to a
+  picture of the window. For plain text from any terminal, pipe it:
+  `make 2>&1 | wexxy ask why did this fail`.
+- **Says how a tag stands as security.** Every read comes with an
+  assessment from a fixed table in the app: EM4100 and other 125 kHz tags
+  (no authentication), Mifare Classic (broken cipher), Ultralight and NTAG,
+  DESFire, ISO 15693, infrared, and fixed-code versus rolling-code sub-GHz
+  remotes. It describes the technology, not how one system is set up.
+- **Compares two captures.** `capture_compare` and the `compare` card put
+  two captures side by side, field by field, with the bits that differ
+  counted when both carry bytes of the same length: the same fob read
+  twice, or two presses of one remote.
+- **Keeps the real infrared timing, when asked.** `ir_receive` with `raw`
+  records a press as its marks and spaces, and a signal the Flipper can't
+  decode arrives that way too. The signal card then draws what was
+  received. Raw sub-GHz is not recorded.
+- **Writes the report.** `write_report` saves a findings report as Markdown
+  in `~/Documents/Wexxy reports`. The wording is the model's; the evidence
+  line under each finding, the note on the technology and the table of
+  captures are filled in from the library.
+- **Watches for tags.** `T`, `wexxy watch on|off`, or asking him, sets the
+  Flipper reading on its own. Each tag or card held to it is saved and
+  announced with its cards, from the app's own facts and with no model
+  call; one left lying on the Flipper is announced once. A question pauses
+  the watch and it resumes after the answer.
 - **Listens on sub-GHz.** `subghz_listen` tunes the Flipper's radio to one
   frequency, or to 315, 433.92, 868.35 and 915 MHz in turn, and reports the
   remotes and sensors it could decode. It only listens.
@@ -65,9 +139,57 @@ levels: basics, bytes, protocol.
   note (`~/.local/share/wexxy/notes.json`, at most 40) that he sees at the
   start of every turn. Captures can be named ("call that one my gym fob"),
   and a tag read again is recognised as the one from before.
+- **Writes on your notepad.** When he has something for you to remember,
+  or you ask him to note something down, `jot` adds a line to the Notes
+  card in the Omarchy side tray (the `snappy.notes` plugin, kept in
+  `~/.local/state/omarchy/snappy.notes.txt`). He can only add; he never
+  reads or changes the rest.
+- **Makes you little apps.** "Create a random name picker" or "make me a
+  tip splitter": `tray_app_write` writes a small Python app into the
+  Sandbox tab of the Omarchy side tray (the `snappy.sandbox` plugin; one
+  file each in `~/.config/omarchy/sandbox`), and the tray opens on it. An
+  app is a form with a picture and an answer under it, not a window: he
+  knows the tab's drawing library (`sandbox.Canvas`, `plot`, `bars`,
+  `pie`), so a picker comes as a wheel turned to its winner and a budget
+  as a chart. Before you are asked, it is checked and then tried once
+  with its default values inside his walled-off sandbox, so mistakes go
+  back to him, not to you. You say yes before it is written, and from
+  then on it is yours: minimize it to keep for later, or delete it, with
+  the buttons in the tab. `tray_apps` lets him read one back to change
+  it. These apps run as you when you use them, not in his sandbox.
+- **Plays your music.** "Play Bohemian Rhapsody" or "put on my liked songs,
+  shuffled": `spotify_search` finds it and `spotify_play` starts it in the
+  Spotify app on your desktop, then the side tray slides out on its Audio
+  tab. `spotify_queue` adds a song after the current one, and
+  `spotify_control` pauses, skips, sets the volume and says what is
+  playing. All of it goes through the Spotify browser in the `snappy.visualizer`
+  plugin (its `spotify.sh` and the `spotify_player` daemon's login); pause
+  and skip go to the Spotify app over MPRIS. The tools are offered only
+  when that script and `spotify_player` are installed, and playing needs
+  Spotify Premium and the Spotify app open.
 - **Looks things up.** With web search on (`wexxy web on|off`), Claude's
-  servers run up to three searches a turn for him. The search words leave
-  this machine with the question; nothing else does.
+  servers run up to three searches a turn for him and read up to three of
+  the pages. The search words and page addresses leave this machine with
+  the question; nothing else does. On a local model he does both himself:
+  searches go to DuckDuckGo's keyless HTML page (or `WEXXY_SEARCH_URL`),
+  six results each as titles, addresses and snippets, and `web_fetch` reads
+  a page as plain text, 6000 characters at a time, menus and scripts left
+  out. PDFs are turned into text inside his sandbox and stay in `/work`
+  for him to search. He can only fetch an address from his search results
+  or one you typed, never one he made up or found inside a page, and never
+  anything on this computer or your own network. No cookies go along.
+- **Hears your other plugins.** He follows the shared event bus,
+  `~/.local/state/omarchy/snappy.events.jsonl`, which your Omarchy plugins
+  and scripts post to with `snappy-event` (in `~/Work/snappy-events`). He
+  says an alert out loud, shows a notice in his bubble without a sound, and
+  keeps the rest for `recent_events` ("did my build pass?"). `snappy-event
+  run -- make` posts whether a long command passed or failed. An alert
+  doesn't need the window open: he says it aloud anyway and a bubble
+  slides out under his bar icon for a few seconds, without taking the
+  keyboard (click it for the full panel). He posts to
+  the bus too: the Flipper coming and going, its battery running low, and
+  each capture. He says an event's line as written; the model sees events
+  only as data. `wexxy events off` switches all of it off.
 - **Starts talking sooner.** Replies stream, so he says his line while the
   cards are still arriving.
 - **Drives the Flipper.** Ask him to pull something up and he does it the way
@@ -118,6 +240,15 @@ levels: basics, bytes, protocol.
   action), `N` or Esc (no), say "yes" or "no", or run `wexxy confirm yes`.
   No answer in 90 seconds is a no. `wexxy confirm reset` makes him ask
   again for everything.
+- **Carries a request through.** "Open a terminal in my wexxy folder, start
+  Claude Code and tell it to add a dark mode" is one turn. He shows the
+  whole plan once (`plan_steps`), and after one yes he does every step in
+  order without stopping: tool calls run one after another, never all at
+  once. `open_terminal` opens your terminal in a folder (a path, or just a
+  folder's name) with a command running, such as `claude '…'`, and `wait`
+  gives a new app a moment before he types into it. "Always" on a plan
+  stops him asking about plans at all. File edits in a project he opened
+  are still shown one by one.
 - **Sets reminders.** `set_reminder` and `list_reminders` use Omarchy's own
   reminders ("remind me in 20 minutes to check the oven").
 - **Works things out in a sandbox.** `run_command` runs shell commands under
@@ -226,6 +357,8 @@ button. Expect the odd false wake-up: the recognizer is small.
 | M | Mute the chirps |
 | F | Chirp from the Flipper or this computer |
 | W | Turn the wake word on or off |
+| C | Keep listening while and after he answers, or not |
+| T | Watch for tags on the Flipper, or stop |
 | D | Let him see your screen, or not |
 | L | Think with Claude or your local model |
 | Enter / A / N | Answer when he asks before acting: yes, always, no |
@@ -246,6 +379,7 @@ wexxy listen           # hands-free: sends when you stop talking
 wexxy wake on          # or off, toggle
 wexxy desktop off      # or on, toggle: his view of your windows and screen
 wexxy web off          # or on, toggle: web search
+wexxy events off       # or on, toggle: the shared event bus
 wexxy local on         # or off, toggle: your Ollama server instead of Claude
 wexxy local model gemma4:26b
 wexxy confirm yes      # or no, always, reset: answer when he asks before acting

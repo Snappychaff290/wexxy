@@ -69,6 +69,18 @@ QString nfcDumpError(const QString &dumpOutput);
 // The same for `ir rx`.
 QJsonObject parseIrReceive(const QString &output);
 
+// What kind of security a capture's technology has, as plain facts for the
+// user and for reports: {"level" (high, medium, low, info or unknown: how
+// easily it is copied or replayed), "security", "why", "advice"}. It speaks
+// about the kind of tag, card or remote, not about one system's setup.
+// Empty when there is nothing to say.
+QJsonObject assess(const QJsonObject &facts);
+
+// Two captures side by side: {"rows": [[name, a, b], ...], "differs":
+// [bool per row], "bits_total", "bits_differing" when both carry bytes of
+// the same length, "identical"}.
+QJsonObject compare(const QJsonObject &a, const QJsonObject &b);
+
 // What `storage list` printed: [{"name", "type": "file"|"dir", "size"}].
 QJsonArray parseStorageList(const QString &output);
 

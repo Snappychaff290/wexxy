@@ -11,9 +11,14 @@ const good = JSON.stringify({ state: {
   desktop: { enabled: true, available: true },
   local: { enabled: true, url: "http://box:11434", model: "gemma4:26b" },
   confirm: { text: "Copy 5 characters to your clipboard?", detail: "hello" },
-  flipper: { connected: true }
+  flipper: { connected: true },
+  levels: [0, 0.25, 1, 7, "loud"], send_in: 0.5, hands_free: true, conversation: true
 } })
 const s = M.parseState(good)
+// Levels outside 0 to 1, or not numbers, draw as silence.
+assert.deepStrictEqual(s.levels, [0, 0.25, 1, 0, 0])
+assert.strictEqual(s.sendIn, 0.5)
+assert.ok(s.handsFree && s.conversation)
 assert.strictEqual(s.mood, "excited")
 assert.strictEqual(s.revealed, 4)
 assert.strictEqual(s.frames, 19)

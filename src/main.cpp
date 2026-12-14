@@ -1,5 +1,6 @@
 // wexxy — a voice AI dolphin that reads and explains what your Flipper Zero finds.
 
+#include <unistd.h>
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
@@ -37,6 +38,7 @@ const char *Usage =
     "With no command, wexxy opens its window. The commands below talk to the\n"
     "window that is already open, so they work from a Hyprland bind or a script.\n\n"
     "  say TEXT                 ask the dolphin something, as if typed\n"
+    "  ask TEXT                 the same, with whatever is piped in sent along: make 2>&1 | wexxy ask why\n"
     "  ptt start|stop|toggle    begin or end a push-to-talk recording\n"
     "  speak TEXT [--mood M]    make the dolphin chirp a line\n"
     "  mood M                   set the dolphin's mood\n"
@@ -45,12 +47,18 @@ const char *Usage =
     "  tool NAME [JSON]         run one of the dolphin's tools and print its result\n"
     "  open | hide | quit       show or hide the main window, or stop Wexxy\n"
     "  wake on|off|toggle       turn the wake word on or off\n"
+    "  conversation on|off|toggle  keep listening while and after he answers a spoken question, or not\n"
     "  desktop on|off|toggle    let the dolphin see your windows, screen and selection, or not\n"
     "  confirm yes|no|always    answer an action he is waiting to do; `confirm reset` makes him ask again\n"
     "  web on|off|toggle        let him look things up on the web, or not\n"
+    "  events [on|off|toggle]   follow the shared event bus (snappy-event), or not; alone, shows it\n"
     "  local on|off|toggle      think with your own Ollama server instead of Claude\n"
     "  local model NAME         which model on that server (e.g. gemma4:26b)\n"
     "  local url URL            where that server is (e.g. http://host:11434)\n"
+    "  watch on|off|toggle      have the Flipper keep reading, and him say what each tag is\n"
+    "  project [PATH|off]       give him one folder to read, search and (after asking) change; alone, shows it\n"
+    "  project allow COMMAND    let him run that exact command in the project, such as bin/test\n"
+    "  project forget COMMAND   take a command off the project's list\n"
     "  wake setup               install the wake word's speech recognizer\n"
     "  plugin install           install the Omarchy bar plugin (snappy.wexbide)\n"
     "  wifi list                this machine's own Wi-Fi radio: networks in range\n"
@@ -188,6 +196,30 @@ int control(const QStringList &arguments) {
         words << arguments[i];
     }
     request["text"] = words.join(' ');
+    if (name == "project" && !words.isEmpty() && !QStringList{"off", "allow", "forget"}.contains(words.first())) {
+        // A folder is named from where the command was typed.
+        request["text"] = QDir::current().absoluteFilePath(words.join(' '));
+    }
+    if (name == "ask") {
+        // Output piped in goes along with the question; the end of it is
+        // what matters when something failed.
+        QString piped;
+        if (!isatty(STDIN_FILENO)) {
+            QFile input;
+            if (input.open(stdin, QIODevice::ReadOnly))
+                piped = QString::fromUtf8(input.readAll()).trimmed();
+        }
+        const int limit = 12000;
+        if (piped.size() > limit)
+            piped = "[... the start is left out ...]\n" + piped.right(limit);
+        request["cmd"] = "say";
+        if (words.isEmpty() && piped.isEmpty()) {
+            err << "ask needs a question, something piped in, or both.\n";
+            return 1;
+        }
+        request["text"] = (words.isEmpty() ? QString("What does this output from my terminal say?") : words.join(' '))
+                          + (piped.isEmpty() ? QString() : "\n\nOutput from my terminal:\n" + piped);
+    }
     if (name == "tool") {
         // wexxy tool NAME ['{"json": "input"}']
         request["text"] = words.value(0);
@@ -213,6 +245,21 @@ int control(const QStringList &arguments) {
     }
     if (json || name == "tool") {
         out << line;
+    } else if (name == "watch") {
+        out << (reply.value("watching").toBool() ? "Watching for tags: on\n" : "Watching for tags: off\n");
+    } else if (name == "project") {
+        if (reply.value("root").toString().isEmpty()) {
+            out << "Project: none. He can't see any of your files.\n";
+        } else {
+            out << "Project: " << reply.value("root").toString() << "\n";
+            QStringList commands;
+            for (const auto &command : reply.value("commands").toArray())
+                commands << command.toString();
+            out << "Commands he may run: " << (commands.isEmpty() ? QString("none") : commands.join(" | ")) << "\n";
+        }
+    } else if (name == "events") {
+        out << (reply.value("events").toBool() ? "Event bus: on" : "Event bus: off") << " ("
+            << reply.value("path").toString() << ")\n";
     } else if (name == "local") {
         out << (reply.value("local").toBool() ? "Local: on" : "Local: off") << " ("
             << reply.value("model").toString() << " at " << reply.value("url").toString() << ")\n";

@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QQuickPaintedItem>
 #include <QTimer>
+#include <QVariantList>
 
 // A Flipper screen: 128x64, one bit per pixel, drawn with hard pixel edges on
 // a backlight colour. It either plays the Flipper's own dolphin animation for
@@ -15,6 +16,8 @@ class Lcd : public QQuickPaintedItem {
     Q_PROPERTY(QByteArray frame READ frame WRITE setFrame NOTIFY frameChanged)
     Q_PROPERTY(QColor ink READ ink WRITE setInk NOTIFY coloursChanged)
     Q_PROPERTY(QColor backlight READ backlight WRITE setBacklight NOTIFY coloursChanged)
+    Q_PROPERTY(QVariantList levels READ levels WRITE setLevels NOTIFY levelsChanged)
+    Q_PROPERTY(double countdown READ countdown WRITE setCountdown NOTIFY levelsChanged)
 
 public:
     static constexpr int Width = 128, Height = 64;
@@ -34,6 +37,17 @@ public:
     void setFrame(const QByteArray &frame);
     void setInk(const QColor &ink);
     void setBacklight(const QColor &backlight);
+    // What the microphone is hearing, drawn across the top of the screen
+    // while he listens: the newest loudness last, each 0 to 1. And how much
+    // of the wait before a hands-free clip is sent is left, 1 to 0, as a
+    // line that runs out; negative for no line.
+    QVariantList levels() const { return m_levels; }
+    double countdown() const { return m_countdown; }
+    void setLevels(const QVariantList &levels);
+    void setCountdown(double countdown);
+    // Draws those onto a screen: 32 bars in rows 0 to 8, the line in rows
+    // 11 and 12, which the listening animation leaves clear.
+    static void drawMeter(QImage &screen, const QList<double> &levels, double countdown);
 
     void paint(QPainter *painter) override;
 
@@ -53,6 +67,7 @@ signals:
     void moodChanged();
     void frameChanged();
     void coloursChanged();
+    void levelsChanged();
 
 private:
     void step();
@@ -64,5 +79,7 @@ private:
     Animation m_animation;
     int m_index = 0;
     QImage m_image;
+    QVariantList m_levels;
+    double m_countdown = -1;
     QTimer m_timer;
 };
